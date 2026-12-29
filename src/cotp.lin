@@ -1,0 +1,297 @@
+//! ISO 8073 COTP (`CR`/`CC`/`DR`/`DT`), Siemens TSAP rack/slot encoding, and EOT fragmentation reassembly.
+
+import bytes
+
+/// COTP PDU type codes (upper nibble).
+pub const COTP_PDU_CR: U8 = 0xE0u8
+pub const COTP_PDU_CC: U8 = 0xD0u8
+pub const COTP_PDU_DR: U8 = 0x80u8
+pub const COTP_PDU_DT: U8 = 0xF0u8
+
+/// COTP variable parameter codes.
+pub const COTP_PARAM_TPDU_SIZE: U8 = 0xC0u8
+pub const COTP_PARAM_SRC_TSAP: U8 = 0xC1u8
+pub const COTP_PARAM_DST_TSAP: U8 = 0xC2u8
+
+/// Siemens S7 PLC family for canonical TSAP derivation.
+pub enum PlcModel {
+	S7_200
+	S7_300
+	S7_400
+	S7_1200
+	S7_1500
+}
+
+/// Siemens S7 connection resource type (`PG = 1`, `OP = 2`, `S7Basic = 3`).
+pub enum S7ConnectionType {
+	Pg
+	Op
+	S7Basic
+}
+
+def S7ConnectionType {
+	/// Returns the wire resource byte (`0x01`, `0x02`, or `0x03`).
+	@NoGC
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.Pg => 0x01u8
+			.Op => 0x02u8
+			.S7Basic => 0x03u8
+		}
+	}
+}
+
+/// Encodes a 2-byte Siemens destination TSAP from `(connType, rack, slot)`.
+///
+/// High byte = `connType` (`1`/`2`/`3`); low byte = `(rack << 5) | slot`.
+pub fun BuildRackSlotTsap(connType: S7ConnectionType, rack: U8, slot: U8) -> U16 ! S7Error {
+	if rack > 7u8 {
+		return .Err(S7Error.New(.InvalidConfig, "rack must be in 0..7"))
+	}
+	if slot > 31u8 {
+		return .Err(S7Error.New(.InvalidConfig, "slot must be in 0..31"))
+	}
+	let hi = (connType.ToByte() as U16) << 8u16
+	let lo = (((rack & 0x07u8) << 5u8) | (slot & 0x1Fu8)) as U16
+	.Ok(hi | lo)
+}
+
+/// Returns canonical `(srcTsap, dstTsap)` for the given Siemens PLC model, rack, and slot.
+pub fun DefaultTsapPair(model: PlcModel, rack: U8, slot: U8) -> struct(U16, U16) ! S7Error {
+	match model {
+		.S7_200 => .Ok(.(0x1000u16, 0x1001u16))
+		.S7_300 | .S7_400 => {
+			let dst = try BuildRackSlotTsap(.Pg, rack, slot)
+			.Ok(.(0x0100u16, dst))
+		}
+		.S7_1200 | .S7_1500 => {
+			let dst = try BuildRackSlotTsap(.Op, rack, slot)
+			.Ok(.(0x0100u16, dst))
+		}
+	}
+}
+
+/// Decoded ISO 8073 COTP TPDU.
+pub enum CotpPdu {
+	ConnectRequest(CotpConnect)
+	ConnectConfirm(CotpConnect)
+	DisconnectRequest(CotpDisconnect)
+	Data(CotpData)
+}
+
+/// Fields for COTP `CR` (`0xE0`) and `CC` (`0xD0`).
+pub struct CotpConnect {
+	pub dstRef: U16
+	pub srcRef: U16
+	pub classOption: U8 = 0u8
+	pub tpduSizeCode: U8 = 0x0Au8 // 2^10 = 1024 bytes
+	pub srcTsap: U16 = 0x0100u16
+	pub dstTsap: U16 = 0x0102u16
+}
+
+/// Fields for COTP `DR` (`0x80`).
+pub struct CotpDisconnect {
+	pub dstRef: U16
+	pub srcRef: U16
+	pub reason: U8 = 0u8
+}
+
+/// Fields for COTP `DT` (`0xF0`) data transfer segment.
+pub struct CotpData {
+	pub tpduNumber: U8
+	pub eot: Bool
+	pub userData: List[U8]
+}
+
+/// Encodes a `CotpPdu` into a `TpktFrame` payload.
+pub fun EncodeCotp(pdu: CotpPdu) -> List[U8] {
+	match pdu {
+		.ConnectRequest(c) => EncodeCotpConnect(COTP_PDU_CR, c)
+		.ConnectConfirm(c) => EncodeCotpConnect(COTP_PDU_CC, c)
+		.DisconnectRequest(d) => {
+			let out = List[U8].WithCapacity(7)
+			out.Push(6u8) // LI
+			out.Push(COTP_PDU_DR)
+			bytes.AppendU16Be(out, d.dstRef)
+			bytes.AppendU16Be(out, d.srcRef)
+			out.Push(d.reason)
+			out
+		}
+		.Data(dt) => {
+			let out = List[U8].WithCapacity(3 + dt.userData.Len())
+			out.Push(2u8) // LI for DT fixed header
+			out.Push(COTP_PDU_DT)
+			let eotBit: U8 = if dt.eot { 0x80u8 } else { 0x00u8 }
+			out.Push(eotBit | (dt.tpduNumber & 0x7Fu8))
+			if dt.userData.Len() > 0 {
+				out.AppendSlice(dt.userData.AsSlice())
+			}
+			out
+		}
+	}
+}
+
+fun EncodeCotpConnect(pduCode: U8, c: CotpConnect) -> List[U8] {
+	// Fixed header after LI: pduCode(1) + dstRef(2) + srcRef(2) + class(1) = 6
+	// Params: tpduSize(3) + srcTsap(4) + dstTsap(4) = 11 => total LI = 17
+	let out = List[U8].WithCapacity(18)
+	out.Push(17u8)
+	out.Push(pduCode)
+	bytes.AppendU16Be(out, c.dstRef)
+	bytes.AppendU16Be(out, c.srcRef)
+	out.Push(c.classOption)
+	// TPDU-SIZE param
+	out.Push(COTP_PARAM_TPDU_SIZE)
+	out.Push(1u8)
+	out.Push(c.tpduSizeCode)
+	// SRC-TSAP param
+	out.Push(COTP_PARAM_SRC_TSAP)
+	out.Push(2u8)
+	bytes.AppendU16Be(out, c.srcTsap)
+	// DST-TSAP param
+	out.Push(COTP_PARAM_DST_TSAP)
+	out.Push(2u8)
+	bytes.AppendU16Be(out, c.dstTsap)
+	out
+}
+
+/// Decodes an ISO 8073 COTP TPDU from a TPKT payload slice.
+pub fun DecodeCotp(raw: Slice[U8]) -> CotpPdu ! S7Error {
+	if raw.Len() < 3 {
+		return .Err(S7Error.New(.InvalidCotp, "COTP payload shorter than 3 bytes"))
+	}
+	let li = raw[0] as I64
+	if li < 2 || li + 1 > raw.Len() {
+		return .Err(S7Error.New(.InvalidCotp, "COTP header length indicator out of bounds"))
+	}
+	let pduType = raw[1] & 0xF0u8
+	if pduType == COTP_PDU_DT {
+		if li < 2 {
+			return .Err(S7Error.New(.InvalidCotp, "COTP DT header too short"))
+		}
+		let nrAndEot = raw[2]
+		let eot = (nrAndEot & 0x80u8) != 0u8
+		let tpduNum = nrAndEot & 0x7Fu8
+		let dataStart = li + 1
+		let userData = List[U8].WithCapacity(raw.Len() - dataStart)
+		if dataStart < raw.Len() {
+			userData.AppendSlice(raw[dataStart..raw.Len()])
+		}
+		return .Ok(.Data(CotpData{ tpduNumber: tpduNum; eot: eot; userData: userData }))
+	}
+	if pduType == COTP_PDU_CR || pduType == COTP_PDU_CC {
+		if li < 6 {
+			return .Err(S7Error.New(.InvalidCotp, "COTP CR/CC header shorter than 6 bytes"))
+		}
+		let dstRef = match bytes.ReadU16BeSlice(raw, 2) {
+			.Ok(v) => v
+			.Err(_) => return .Err(S7Error.New(.InvalidCotp, "failed to read COTP dstRef"))
+		}
+		let srcRef = match bytes.ReadU16BeSlice(raw, 4) {
+			.Ok(v) => v
+			.Err(_) => return .Err(S7Error.New(.InvalidCotp, "failed to read COTP srcRef"))
+		}
+		let cls = raw[6]
+		var tpduSize: U8 = 0x0Au8
+		var srcTsap: U16 = 0u16
+		var dstTsap: U16 = 0u16
+		var pos: I64 = 7
+		let hdrEnd = li + 1
+		for pos < hdrEnd {
+			if pos + 2 > hdrEnd {
+				return .Err(S7Error.New(.InvalidCotp, "truncated COTP parameter header"))
+			}
+			let pCode = raw[pos]
+			let pLen = raw[pos + 1] as I64
+			pos += 2
+			if pos + pLen > hdrEnd {
+				return .Err(S7Error.New(.InvalidCotp, "COTP parameter value exceeds header bounds"))
+			}
+			if pCode == COTP_PARAM_TPDU_SIZE && pLen == 1 {
+				tpduSize = raw[pos]
+			} else if pCode == COTP_PARAM_SRC_TSAP && pLen == 2 {
+				srcTsap = match bytes.ReadU16BeSlice(raw, pos) {
+					.Ok(v) => v
+					.Err(_) => return .Err(S7Error.New(.InvalidCotp, "invalid SRC-TSAP"))
+				}
+			} else if pCode == COTP_PARAM_DST_TSAP && pLen == 2 {
+				dstTsap = match bytes.ReadU16BeSlice(raw, pos) {
+					.Ok(v) => v
+					.Err(_) => return .Err(S7Error.New(.InvalidCotp, "invalid DST-TSAP"))
+				}
+			}
+			pos += pLen
+		}
+		let conn = CotpConnect{
+			dstRef: dstRef
+			srcRef: srcRef
+			classOption: cls
+			tpduSizeCode: tpduSize
+			srcTsap: srcTsap
+			dstTsap: dstTsap
+		}
+		if pduType == COTP_PDU_CR {
+			return .Ok(.ConnectRequest(conn))
+		}
+		return .Ok(.ConnectConfirm(conn))
+	}
+	if pduType == COTP_PDU_DR {
+		if li < 6 {
+			return .Err(S7Error.New(.InvalidCotp, "COTP DR header shorter than 6 bytes"))
+		}
+		let dstRef = match bytes.ReadU16BeSlice(raw, 2) {
+			.Ok(v) => v
+			.Err(_) => return .Err(S7Error.New(.InvalidCotp, "failed to read COTP DR dstRef"))
+		}
+		let srcRef = match bytes.ReadU16BeSlice(raw, 4) {
+			.Ok(v) => v
+			.Err(_) => return .Err(S7Error.New(.InvalidCotp, "failed to read COTP DR srcRef"))
+		}
+		let reason = raw[6]
+		return .Ok(.DisconnectRequest(CotpDisconnect{ dstRef: dstRef; srcRef: srcRef; reason: reason }))
+	}
+	.Err(S7Error.New(.InvalidCotp, "unsupported COTP PDU type: " + pduType.ToString()))
+}
+
+/// Stateful ISO 8073 COTP DT EOT-fragmentation reassembler enforcing `maxReassembledBytes`.
+pub struct CotpReassembler {
+	limits: S7Limits
+	buf: List[U8]
+}
+
+def CotpReassembler {
+	/// Creates a new `CotpReassembler`.
+	pub fun New(limits: S7Limits) -> CotpReassembler {
+		CotpReassembler{ limits: limits; buf: List[U8].New() }
+	}
+
+	/// Clears any buffered fragments.
+	pub fun Reset(var self) {
+		self.buf.Clear()
+	}
+
+	/// Feeds one `CotpData` segment; returns `.Ok(.Some(completeS7Pdu))` when `eot == true`.
+	pub fun Push(var self, seg: CotpData) -> ?List[U8] ! S7Error {
+		if self.buf.Len() + seg.userData.Len() > self.limits.maxReassembledBytes {
+			self.buf.Clear()
+			return .Err(S7Error.New(.LimitExceeded, "COTP reassembled payload exceeds maxReassembledBytes"))
+		}
+		if seg.eot && self.buf.Len() == 0 {
+			let out = List[U8].WithCapacity(seg.userData.Len())
+			if seg.userData.Len() > 0 {
+				out.AppendSlice(seg.userData.AsSlice())
+			}
+			return .Ok(.Some(out))
+		}
+		if seg.userData.Len() > 0 {
+			self.buf.AppendSlice(seg.userData.AsSlice())
+		}
+		if !seg.eot {
+			return .Ok(.None)
+		}
+		let out = List[U8].WithCapacity(self.buf.Len())
+		out.AppendSlice(self.buf.AsSlice())
+		self.buf.Clear()
+		.Ok(.Some(out))
+	}
+}

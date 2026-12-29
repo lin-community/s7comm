@@ -1,0 +1,210 @@
+//! `smart-socket` RFC 1006 TPKT framing adapter and loopback TCP client/server wrappers for S7comm.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+
+/// Creates a `smart_socket.Protocol[TpktFrame]` decoding/encoding RFC 1006 TPKT directly on `ReadBuffer`.
+pub fun TpktProtocol(limits: S7Limits) -> smart_socket.Protocol[TpktFrame] {
+	smart_socket.Protocol[TpktFrame]{
+		decode: (var buf) => {
+			match TryDecodeTpkt(buf.ReadableSlice(), limits) {
+				.Ok(opt) => match opt {
+					.None => .Ok(.None)
+					.Some(pair) => {
+						buf.Consume(pair.1)
+						.Ok(.Some(pair.0))
+					}
+				}
+				.Err(e) => {
+					let kind: smart_socket.SocketErrorKind = if e.kind == .LimitExceeded {
+						.LimitExceeded
+					} else {
+						.Protocol
+					}
+					.Err(smart_socket.SocketError.New(kind, e.message))
+				}
+			}
+		}
+		encode: (frame, var out) => {
+			match EncodeTpkt(frame, limits, var out) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => {
+					let kind: smart_socket.SocketErrorKind = if e.kind == .LimitExceeded {
+						.LimitExceeded
+					} else {
+						.Protocol
+					}
+					.Err(smart_socket.SocketError.New(kind, e.message))
+				}
+			}
+		}
+	}
+}
+
+/// Encodes a `TpktFrame` into wire bytes.
+pub fun EncodeTpktWire(frame: TpktFrame, limits: S7Limits) -> List[U8] ! S7Error {
+	var out = List[U8].WithCapacity(TPKT_HEADER_LEN + frame.payload.Len())
+	try EncodeTpkt(frame, limits, var out)
+	.Ok(out)
+}
+
+/// Simulated Siemens S7 PLC TCP server backed by `smart_socket.QuickServer[TpktFrame]`.
+pub struct S7TcpServer {
+	server: smart_socket.QuickServer[TpktFrame]
+	core: Mutex[S7MockPlcCore]
+	limits: S7Limits
+	pub decodeErrorCh: Channel[smart_socket.SocketErrorKind]
+}
+
+def S7TcpServer {
+	/// Creates a new `S7TcpServer` hosting `core`.
+	pub fun New(core: S7MockPlcCore, limits: S7Limits) -> S7TcpServer {
+		let mu = Mutex[S7MockPlcCore].New(core)
+		let errCh = Channel[smart_socket.SocketErrorKind].New(16)
+		let proto = TpktProtocol(limits)
+		let proc = smart_socket.MessageProcessor[TpktFrame]{
+			process: (sess, frame) => {
+				let res = mu.With(c => (*c).HandleTpkt(frame))
+				match res {
+					.Ok(replyOpt) => match replyOpt {
+						.Some(reply) => {
+							match EncodeTpktWire(reply, limits) {
+								.Ok(wire) => {
+									_ = sess.Write(wire.AsSlice())
+								}
+								.Err(_) => {
+									sess.Close(true)
+								}
+							}
+						}
+						.None => {}
+					}
+					.Err(_) => {
+						sess.Close(true)
+					}
+				}
+			}
+			onStateEvent: (_s, ev) => {
+				match ev {
+					.DecodeError(e) => {
+						_ = errCh.TrySend(e.kind)
+					}
+					_ => {}
+				}
+			}
+		}
+		S7TcpServer{
+			server: smart_socket.QuickServer[TpktFrame].New(proto, proc)
+			core: mu
+			limits: limits
+			decodeErrorCh: errCh
+		}
+	}
+
+	/// Binds and starts listening on `host:port` (pass `0u16` for an ephemeral port).
+	pub fun Start(var self, host: String, port: U16) -> U16 ! S7Error {
+		match self.server.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(S7Error.New(.Transport, e.message))
+		}
+		match self.server.Start() {
+			.Ok(_) => .Ok(self.server.Port())
+			.Err(e) => .Err(S7Error.New(.Transport, e.message))
+		}
+	}
+
+	/// Shuts down the server cleanly.
+	pub fun Shutdown(var self) {
+		self.server.Shutdown()
+	}
+}
+
+/// Siemens S7 TCP client backed by `smart_socket.QuickClient[TpktFrame]` and `S7ClientCore`.
+pub struct S7TcpClient {
+	client: smart_socket.QuickClient[TpktFrame]
+	session: ?smart_socket.Session
+	rxCh: Channel[TpktFrame]
+	pub core: S7ClientCore
+	limits: S7Limits
+}
+
+def S7TcpClient {
+	/// Creates a new `S7TcpClient` wrapping `core`.
+	pub fun New(core: S7ClientCore, limits: S7Limits) -> S7TcpClient {
+		let rxCh = Channel[TpktFrame].New(32)
+		let proto = TpktProtocol(limits)
+		let proc = smart_socket.MessageProcessor[TpktFrame].FromHandler { _s, frame =>
+			_ = rxCh.TrySend(frame)
+		}
+		S7TcpClient{
+			client: smart_socket.QuickClient[TpktFrame].New(proto, proc)
+			session: .None
+			rxCh: rxCh
+			core: core
+			limits: limits
+		}
+	}
+
+	/// Connects to `addr` (e.g. `"127.0.0.1:102"`), performs COTP CR/CC and S7 SetupCommunication.
+	pub fun ConnectAndNegotiate(var self, addr: String, desiredPduLen: U16, timeoutMs: I64) -> U16 ! S7Error {
+		match self.client.Connect(addr) {
+			.Ok(s) => {
+				self.session = .Some(s)
+			}
+			.Err(e) => return .Err(S7Error.New(.Transport, e.message))
+		}
+		let cr = try self.core.BuildCotpConnect()
+		try self.SendTpkt(cr)
+		let cc = try self.RecvTpkt(timeoutMs)
+		_ = try self.core.HandleCotpConfirm(cc)
+
+		let setup = try self.core.BuildSetupCommunication(desiredPduLen)
+		try self.SendTpkt(setup)
+		let setupReply = try self.RecvS7Pdu(timeoutMs)
+		match setupReply {
+			.SetupCommResponse(_, p) => .Ok(p.pduLength)
+			.ErrorResponse(_, ec, code) => .Err(S7Error.FromPlcCode(ec, code))
+			_ => .Err(S7Error.New(.InvalidPdu, "expected SetupCommResponse"))
+		}
+	}
+
+	/// Sends one `TpktFrame` over the active `smart_socket.Session`.
+	pub fun SendTpkt(self, frame: TpktFrame) -> Unit ! S7Error {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(S7Error.New(.Transport, "S7 client not connected"))
+		}
+		let wire = try EncodeTpktWire(frame, self.limits)
+		match sess.Write(wire.AsSlice()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(S7Error.New(.Transport, e.message))
+		}
+	}
+
+	/// Waits for one inbound `TpktFrame` up to `timeoutMs`.
+	pub fun RecvTpkt(self, timeoutMs: I64) -> TpktFrame ! S7Error {
+		match self.rxCh.RecvTimeoutMs(timeoutMs) {
+			.Ok(f) => .Ok(f)
+			_ => .Err(S7Error.New(.Transport, "timed out waiting for S7 TPKT frame"))
+		}
+	}
+
+	/// Receives TPKT/COTP segments until a full S7 PDU is reassembled and decoded.
+	pub fun RecvS7Pdu(var self, timeoutMs: I64) -> S7Pdu ! S7Error {
+		for true {
+			let f = try self.RecvTpkt(timeoutMs)
+			match try self.core.HandleDataFrame(f) {
+				.Some(pdu) => return .Ok(pdu)
+				.None => {}
+			}
+		}
+		.Err(S7Error.New(.Transport, "unreachable"))
+	}
+
+	/// Closes the client connection.
+	pub fun Close(var self) {
+		self.client.Close()
+		self.session = .None
+	}
+}

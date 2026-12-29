@@ -1,0 +1,80 @@
+//! RFC 1006 TPKT framing header codec (`version = 3`, strict length bounds).
+
+import bytes
+
+/// RFC 1006 TPKT header length in bytes (`version`, `reserved`, `u16be length`).
+pub const TPKT_HEADER_LEN: I64 = 4
+
+/// RFC 1006 TPKT version byte (`3`).
+pub const TPKT_VERSION: U8 = 3u8
+
+/// A decoded RFC 1006 TPKT frame carrying a COTP/TPDU payload.
+pub struct TpktFrame {
+	pub payload: List[U8]
+}
+
+def TpktFrame {
+	/// Creates a `TpktFrame` copying `payload`.
+	pub fun New(payload: Slice[U8]) -> TpktFrame {
+		let copy = List[U8].WithCapacity(payload.Len())
+		if payload.Len() > 0 {
+			copy.AppendSlice(payload)
+		}
+		TpktFrame{ payload: copy }
+	}
+}
+
+/// Encodes `frame` into RFC 1006 wire format (`0x03 0x00 <len_hi> <len_lo> <payload>`), appending to `out`.
+pub fun EncodeTpkt(frame: TpktFrame, limits: S7Limits, var out: List[U8]) -> Unit ! S7Error {
+	try limits.Validate()
+	let totalLen = TPKT_HEADER_LEN + frame.payload.Len()
+	if totalLen > limits.maxTpktLength || totalLen > 65_535 {
+		return .Err(S7Error.New(.LimitExceeded, "TPKT frame exceeds maxTpktLength"))
+	}
+	out.Reserve(totalLen)
+	out.Push(TPKT_VERSION)
+	out.Push(0u8)
+	bytes.AppendU16Be(out, totalLen as U16)
+	if frame.payload.Len() > 0 {
+		out.AppendSlice(frame.payload.AsSlice())
+	}
+	.Ok(.())
+}
+
+/// Attempts to decode one complete RFC 1006 TPKT frame from `buf`.
+///
+/// - `.Ok(.None)`: incomplete half-packet; wait for more bytes.
+/// - `.Ok(.Some((frame, consumedBytes)))`: complete frame decoded.
+/// - `.Err(.InvalidTpkt / .LimitExceeded)`: malformed header, wrong version, or oversized length.
+pub fun TryDecodeTpkt(buf: Slice[U8], limits: S7Limits) -> ?struct(TpktFrame, I64) ! S7Error {
+	try limits.Validate()
+	if buf.Len() < TPKT_HEADER_LEN {
+		return .Ok(.None)
+	}
+	if buf[0] != TPKT_VERSION {
+		return .Err(S7Error.New(.InvalidTpkt, "invalid TPKT version: " + buf[0].ToString() + " (expected 3)"))
+	}
+	if buf[1] != 0u8 {
+		return .Err(S7Error.New(.InvalidTpkt, "non-zero TPKT reserved byte: " + buf[1].ToString()))
+	}
+	let totalLen = match bytes.ReadU16BeSlice(buf, 2) {
+		.Ok(v) => v as I64
+		.Err(_) => return .Err(S7Error.New(.InvalidTpkt, "failed to read TPKT length"))
+	}
+	if totalLen < TPKT_HEADER_LEN + 2 {
+		return .Err(S7Error.New(.InvalidTpkt, "TPKT length too small for COTP header: " + totalLen.ToString()))
+	}
+	if totalLen > limits.maxTpktLength {
+		return .Err(S7Error.New(
+			.LimitExceeded,
+			"TPKT length " + totalLen.ToString() + " exceeds maxTpktLength " + limits.maxTpktLength.ToString(),
+		))
+	}
+	if buf.Len() < totalLen {
+		return .Ok(.None)
+	}
+	let bodyLen = totalLen - TPKT_HEADER_LEN
+	let payload = List[U8].WithCapacity(bodyLen)
+	payload.AppendSlice(buf[TPKT_HEADER_LEN..totalLen])
+	.Ok(.Some(.(TpktFrame{ payload: payload }, totalLen)))
+}

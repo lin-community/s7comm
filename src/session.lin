@@ -1,0 +1,458 @@
+//! Sans-IO S7comm client & mock-PLC state machines with strict Read-Only safety guard.
+
+/// Connection lifecycle state of an S7comm session.
+pub enum S7SessionState {
+	Disconnected
+	CotpConnecting
+	CotpConnected
+	Negotiating
+	Ready
+	Closed
+}
+
+def S7SessionState: Eq {
+	/// Returns `true` if both states match.
+	@NoGC
+	pub fun Eq(self, other: S7SessionState) -> Bool {
+		match self {
+			.Disconnected => match other {
+				.Disconnected => true
+				_ => false
+			}
+			.CotpConnecting => match other {
+				.CotpConnecting => true
+				_ => false
+			}
+			.CotpConnected => match other {
+				.CotpConnected => true
+				_ => false
+			}
+			.Negotiating => match other {
+				.Negotiating => true
+				_ => false
+			}
+			.Ready => match other {
+				.Ready => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Sans-IO S7comm client state machine with default Read-Only safety guard (`allowWrite = false`).
+pub struct S7ClientCore {
+	pub state: S7SessionState
+	pub limits: S7Limits
+	pub safety: S7SafetyPolicy
+	pub srcTsap: U16
+	pub dstTsap: U16
+	pub negotiatedPduLen: U16
+	pub nextPduRef: U16
+	pub reassembler: CotpReassembler
+}
+
+def S7ClientCore {
+	/// Creates a new `S7ClientCore` with strict Read-Only safety policy (`allowWrite = false`).
+	pub fun New(model: PlcModel, rack: U8, slot: U8, limits: S7Limits) -> S7ClientCore ! S7Error {
+		try limits.Validate()
+		let tsaps = try DefaultTsapPair(model, rack, slot)
+		.Ok(S7ClientCore{
+			state: .Disconnected
+			limits: limits
+			safety: S7SafetyPolicy.ReadOnly()
+			srcTsap: tsaps.0
+			dstTsap: tsaps.1
+			negotiatedPduLen: 240u16
+			nextPduRef: 1u16
+			reassembler: CotpReassembler.New(limits)
+		})
+	}
+
+	/// Explicitly opts into allowing PLC `WriteVar` requests (disabled by default for safety).
+	pub fun WithSafetyPolicy(self, policy: S7SafetyPolicy) -> S7ClientCore {
+		S7ClientCore{
+			state: self.state
+			limits: self.limits
+			safety: policy
+			srcTsap: self.srcTsap
+			dstTsap: self.dstTsap
+			negotiatedPduLen: self.negotiatedPduLen
+			nextPduRef: self.nextPduRef
+			reassembler: self.reassembler
+		}
+	}
+
+	fun AllocRef(var self) -> U16 {
+		let r = self.nextPduRef
+		self.nextPduRef += 1u16
+		if self.nextPduRef == 0u16 {
+			self.nextPduRef = 1u16
+		}
+		r
+	}
+
+	/// Builds the ISO 8073 COTP `CR` TPKT frame and transitions `Disconnected -> CotpConnecting`.
+	pub fun BuildCotpConnect(var self) -> TpktFrame ! S7Error {
+		if self.state != .Disconnected {
+			return .Err(S7Error.New(.ProtocolState, "COTP CR requires Disconnected state"))
+		}
+		let cr = CotpConnect{
+			dstRef: 0u16
+			srcRef: 0x0001u16
+			classOption: 0u8
+			tpduSizeCode: 0x0Au8
+			srcTsap: self.srcTsap
+			dstTsap: self.dstTsap
+		}
+		self.state = .CotpConnecting
+		.Ok(TpktFrame{ payload: EncodeCotp(.ConnectRequest(cr)) })
+	}
+
+	/// Handles an inbound COTP `CC` TPKT frame and transitions `CotpConnecting -> CotpConnected`.
+	pub fun HandleCotpConfirm(var self, frame: TpktFrame) -> CotpConnect ! S7Error {
+		if self.state != .CotpConnecting {
+			return .Err(S7Error.New(.ProtocolState, "COTP CC requires CotpConnecting state"))
+		}
+		match try DecodeCotp(frame.payload.AsSlice()) {
+			.ConnectConfirm(cc) => {
+				self.state = .CotpConnected
+				.Ok(cc)
+			}
+			_ => .Err(S7Error.New(.InvalidCotp, "expected COTP CC frame"))
+		}
+	}
+
+	/// Builds an S7 `SetupCommunication` request wrapped in COTP DT + TPKT.
+	pub fun BuildSetupCommunication(var self, desiredPduLen: U16) -> TpktFrame ! S7Error {
+		if self.state != .CotpConnected {
+			return .Err(S7Error.New(.ProtocolState, "SetupCommunication requires CotpConnected state"))
+		}
+		let ref = self.AllocRef()
+		let req = S7Pdu.SetupCommRequest(
+			ref,
+			SetupCommParams{ maxAmqCalling: 1u16; maxAmqCalled: 1u16; pduLength: desiredPduLen },
+		)
+		let pduBytes = try EncodeS7Pdu(req, self.limits)
+		let dt = EncodeCotp(.Data(CotpData{ tpduNumber: 0u8; eot: true; userData: pduBytes }))
+		self.state = .Negotiating
+		.Ok(TpktFrame{ payload: dt })
+	}
+
+	/// Builds a multi-item `ReadVar` request wrapped in COTP DT + TPKT.
+	pub fun BuildReadVar(var self, items: List[S7ItemSpec]) -> TpktFrame ! S7Error {
+		if self.state != .Ready {
+			return .Err(S7Error.New(.ProtocolState, "ReadVar requires Ready state"))
+		}
+		let ref = self.AllocRef()
+		let pduBytes = try EncodeS7Pdu(.ReadVarRequest(ref, items), self.limits)
+		if pduBytes.Len() > self.negotiatedPduLen as I64 {
+			return .Err(S7Error.New(.LimitExceeded, "ReadVar request exceeds negotiated PDU size"))
+		}
+		.Ok(TpktFrame{
+			payload: EncodeCotp(.Data(CotpData{ tpduNumber: 0u8; eot: true; userData: pduBytes }))
+		})
+	}
+
+	/// Builds a multi-item `WriteVar` request; **blocked with `WriteProtected` unless `safety.allowWrite == true`**.
+	pub fun BuildWriteVar(var self, specs: List[S7ItemSpec], values: List[S7DataItem]) -> TpktFrame ! S7Error {
+		if !self.safety.allowWrite {
+			return .Err(S7Error.New(
+				.WriteProtected,
+				"PLC WriteVar blocked by default Read-Only safety guard (enable S7SafetyPolicy.AllowReadWrite() explicitly)",
+			))
+		}
+		if self.state != .Ready {
+			return .Err(S7Error.New(.ProtocolState, "WriteVar requires Ready state"))
+		}
+		let ref = self.AllocRef()
+		let pduBytes = try EncodeS7Pdu(.WriteVarRequest(ref, specs, values), self.limits)
+		if pduBytes.Len() > self.negotiatedPduLen as I64 {
+			return .Err(S7Error.New(.LimitExceeded, "WriteVar request exceeds negotiated PDU size"))
+		}
+		.Ok(TpktFrame{
+			payload: EncodeCotp(.Data(CotpData{ tpduNumber: 0u8; eot: true; userData: pduBytes }))
+		})
+	}
+
+	/// Feeds an inbound TPKT frame carrying a COTP DT (potentially EOT-fragmented) and decodes the S7 response PDU.
+	pub fun HandleDataFrame(var self, frame: TpktFrame) -> ?S7Pdu ! S7Error {
+		match try DecodeCotp(frame.payload.AsSlice()) {
+			.Data(dt) => {
+				match try self.reassembler.Push(dt) {
+					.None => .Ok(.None)
+					.Some(s7Bytes) => {
+						let pdu = try DecodeS7Pdu(s7Bytes.AsSlice(), self.limits)
+						match pdu {
+							.SetupCommResponse(_, params) => {
+								self.negotiatedPduLen = params.pduLength
+								self.state = .Ready
+							}
+							_ => {}
+						}
+						.Ok(.Some(pdu))
+					}
+				}
+			}
+			.DisconnectRequest(_) => {
+				self.state = .Closed
+				.Err(S7Error.New(.ProtocolState, "PLC sent COTP DisconnectRequest"))
+			}
+			_ => .Err(S7Error.New(.InvalidCotp, "expected COTP DT frame"))
+		}
+	}
+}
+
+/// Sans-IO simulated Siemens S7 PLC server core supporting DB, M, I, Q, T, C memory areas.
+pub struct S7MockPlcCore {
+	pub state: S7SessionState
+	pub limits: S7Limits
+	pub safety: S7SafetyPolicy
+	pub maxPduLen: U16
+	pub negotiatedPduLen: U16
+	pub reassembler: CotpReassembler
+	dbs: Map[U16, List[U8]]
+	areaM: List[U8]
+	areaI: List[U8]
+	areaQ: List[U8]
+	areaT: List[U8]
+	areaC: List[U8]
+}
+
+def S7MockPlcCore {
+	/// Creates a new `S7MockPlcCore` with 256-byte M/I/Q/T/C areas and configurable write safety policy.
+	pub fun New(maxPduLen: U16, safety: S7SafetyPolicy, limits: S7Limits) -> S7MockPlcCore {
+		S7MockPlcCore{
+			state: .Disconnected
+			limits: limits
+			safety: safety
+			maxPduLen: maxPduLen
+			negotiatedPduLen: maxPduLen
+			reassembler: CotpReassembler.New(limits)
+			dbs: Map[U16, List[U8]].New()
+			areaM: ZeroBytes(256)
+			areaI: ZeroBytes(256)
+			areaQ: ZeroBytes(256)
+			areaT: ZeroBytes(256)
+			areaC: ZeroBytes(256)
+		}
+	}
+
+	/// Provisions a zero-initialized Data Block `DB<dbNum>` of `sizeBytes` bytes.
+	pub fun AddDataBlock(self, dbNum: U16, sizeBytes: I64) {
+		self.dbs.Set(dbNum, ZeroBytes(sizeBytes))
+	}
+
+	/// Pre-populates bytes into a Data Block `DB<dbNum>` at `offset`.
+	pub fun SeedDbBytes(self, dbNum: U16, offset: I64, data: Slice[U8]) -> Unit ! S7Error {
+		let db = match self.dbs.Get(dbNum) {
+			.Some(b) => b
+			.None => return .Err(S7Error.New(.InvalidPdu, "DB not found"))
+		}
+		if offset < 0 || offset + data.Len() > db.Len() {
+			return .Err(S7Error.New(.InvalidPdu, "DB seed out of bounds"))
+		}
+		var i: I64 = 0
+		for i < data.Len() {
+			db[offset + i] = data[i]
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Pre-populates bytes into `M`, `I`, `Q`, `T`, or `C` memory area at `offset`.
+	pub fun SeedAreaBytes(self, area: S7Area, offset: I64, data: Slice[U8]) -> Unit ! S7Error {
+		let mem = match self.SelectArea(area, 0u16) {
+			.Some(b) => b
+			.None => return .Err(S7Error.New(.InvalidPdu, "area not found"))
+		}
+		if offset < 0 || offset + data.Len() > mem.Len() {
+			return .Err(S7Error.New(.InvalidPdu, "area seed out of bounds"))
+		}
+		var i: I64 = 0
+		for i < data.Len() {
+			mem[offset + i] = data[i]
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	fun SelectArea(self, area: S7Area, dbNum: U16) -> ?List[U8] {
+		match area {
+			.DataBlock => self.dbs.Get(dbNum)
+			.Flags => .Some(self.areaM)
+			.Inputs => .Some(self.areaI)
+			.Outputs => .Some(self.areaQ)
+			.Timers => .Some(self.areaT)
+			.Counters => .Some(self.areaC)
+		}
+	}
+
+	/// Processes one inbound TPKT frame and returns an optional outbound TPKT reply frame.
+	pub fun HandleTpkt(var self, frame: TpktFrame) -> ?TpktFrame ! S7Error {
+		let cotp = try DecodeCotp(frame.payload.AsSlice())
+		match cotp {
+			.ConnectRequest(cr) => {
+				self.state = .CotpConnected
+				let cc = CotpConnect{
+					dstRef: cr.srcRef
+					srcRef: 0x0002u16
+					classOption: 0u8
+					tpduSizeCode: cr.tpduSizeCode
+					srcTsap: cr.srcTsap
+					dstTsap: cr.dstTsap
+				}
+				.Ok(.Some(TpktFrame{ payload: EncodeCotp(.ConnectConfirm(cc)) }))
+			}
+			.DisconnectRequest(_) => {
+				self.state = .Closed
+				.Ok(.None)
+			}
+			.Data(dt) => {
+				match try self.reassembler.Push(dt) {
+					.None => .Ok(.None)
+					.Some(s7Bytes) => {
+						let req = try DecodeS7Pdu(s7Bytes.AsSlice(), self.limits)
+						let resp = try self.HandleS7Pdu(req)
+						let respBytes = try EncodeS7Pdu(resp, self.limits)
+						let outCotp = EncodeCotp(.Data(CotpData{ tpduNumber: 0u8; eot: true; userData: respBytes }))
+						.Ok(.Some(TpktFrame{ payload: outCotp }))
+					}
+				}
+			}
+			.ConnectConfirm(_) => .Err(S7Error.New(.InvalidCotp, "unexpected COTP CC on PLC server"))
+		}
+	}
+
+	fun HandleS7Pdu(var self, req: S7Pdu) -> S7Pdu ! S7Error {
+		match req {
+			.SetupCommRequest(ref, p) => {
+				let negPdu = if p.pduLength < self.maxPduLen && p.pduLength >= 64u16 {
+					p.pduLength
+				} else {
+					self.maxPduLen
+				}
+				self.negotiatedPduLen = negPdu
+				self.state = .Ready
+				.Ok(.SetupCommResponse(ref, SetupCommParams{
+					maxAmqCalling: p.maxAmqCalling
+					maxAmqCalled: p.maxAmqCalled
+					pduLength: negPdu
+				}))
+			}
+			.ReadVarRequest(ref, specs) => {
+				let outItems = List[S7DataItem].WithCapacity(specs.Len())
+				var i: I64 = 0
+				for i < specs.Len() {
+					outItems.Push(self.ExecReadItem(specs[i]))
+					i += 1
+				}
+				.Ok(.ReadVarResponse(ref, outItems))
+			}
+			.WriteVarRequest(ref, specs, vals) => {
+				if !self.safety.allowWrite {
+					return .Ok(.ErrorResponse(ref, 0x87u8, 0x02u8))
+				}
+				let codes = List[S7ReturnCode].WithCapacity(specs.Len())
+				var i: I64 = 0
+				for i < specs.Len() {
+					codes.Push(self.ExecWriteItem(specs[i], vals[i]))
+					i += 1
+				}
+				.Ok(.WriteVarResponse(ref, codes))
+			}
+			_ => .Err(S7Error.New(.InvalidPdu, "unsupported S7 request PDU on PLC server"))
+		}
+	}
+
+	fun ExecReadItem(self, spec: S7ItemSpec) -> S7DataItem {
+		let mem = match self.SelectArea(spec.area, spec.dbNumber) {
+			.Some(m) => m
+			.None => return S7DataItem{
+				returnCode: .ObjectDoesNotExist
+				dataTransportSize: 0u8
+				data: List[U8].New()
+			}
+		}
+		if spec.transportSize == .Bit {
+			if spec.byteOffset < 0 || spec.byteOffset >= mem.Len() {
+				return S7DataItem{
+					returnCode: .InvalidAddress
+					dataTransportSize: 0u8
+					data: List[U8].New()
+				}
+			}
+			let bitVal: U8 = if ((mem[spec.byteOffset] >> spec.bitOffset) & 1u8) != 0u8 {
+				1u8
+			} else {
+				0u8
+			}
+			let out = List[U8].WithCapacity(1)
+			out.Push(bitVal)
+			return S7DataItem{ returnCode: .Success; dataTransportSize: 0x03u8; data: out }
+		}
+		let totalBytes = spec.count as I64 * spec.transportSize.ElementBytes()
+		if spec.byteOffset < 0 || spec.byteOffset + totalBytes > mem.Len() {
+			return S7DataItem{
+				returnCode: .InvalidAddress
+				dataTransportSize: 0u8
+				data: List[U8].New()
+			}
+		}
+		let out = List[U8].WithCapacity(totalBytes)
+		out.AppendSlice(mem.AsSlice()[spec.byteOffset..spec.byteOffset + totalBytes])
+		S7DataItem{
+			returnCode: .Success
+			dataTransportSize: spec.transportSize.DataItemTypeByte()
+			data: out
+		}
+	}
+
+	fun ExecWriteItem(self, spec: S7ItemSpec, item: S7DataItem) -> S7ReturnCode {
+		let mem = match self.SelectArea(spec.area, spec.dbNumber) {
+			.Some(m) => m
+			.None => return .ObjectDoesNotExist
+		}
+		if spec.transportSize == .Bit {
+			if spec.byteOffset < 0 || spec.byteOffset >= mem.Len() {
+				return .InvalidAddress
+			}
+			if item.data.Len() < 1 {
+				return .DataTypeInconsistent
+			}
+			let mask = 1u8 << spec.bitOffset
+			if item.data[0] != 0u8 {
+				mem[spec.byteOffset] = mem[spec.byteOffset] | mask
+			} else {
+				mem[spec.byteOffset] = mem[spec.byteOffset] & ~mask
+			}
+			return .Success
+		}
+		let totalBytes = spec.count as I64 * spec.transportSize.ElementBytes()
+		if item.data.Len() != totalBytes {
+			return .DataTypeInconsistent
+		}
+		if spec.byteOffset < 0 || spec.byteOffset + totalBytes > mem.Len() {
+			return .InvalidAddress
+		}
+		var i: I64 = 0
+		for i < totalBytes {
+			mem[spec.byteOffset + i] = item.data[i]
+			i += 1
+		}
+		.Success
+	}
+}
+
+fun ZeroBytes(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}

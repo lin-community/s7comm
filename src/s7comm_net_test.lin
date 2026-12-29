@@ -1,0 +1,83 @@
+//! Loopback TCP mock-PLC E2E tests for `s7comm` using the `smart-socket` TPKT framing adapter.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import bytes
+import std.net
+import std.testing
+
+@Test
+fun TestS7LoopbackMockPlcE2EAndMalformedFuzz(t: ^testing.Test) {
+	let limits = S7Limits.Default()
+	let plc = S7MockPlcCore.New(480u16, S7SafetyPolicy.AllowReadWrite(), limits)
+	plc.AddDataBlock(1u16, 64)
+	plc.AddDataBlock(2u16, 64)
+	let db1Seed = List[U8].New()
+	bytes.AppendU32Be(db1Seed, 0xCAFE_BABEu32)
+	_ = t.AssertOk(plc.SeedDbBytes(1u16, 0, db1Seed.AsSlice()))
+	_ = t.AssertOk(plc.SeedDbBytes(2u16, 8, EncodeS7Real(50.5f32).AsSlice()))
+
+	var server = S7TcpServer.New(plc, limits)
+	let port = t.AssertOk(server.Start("127.0.0.1", 0u16))
+	let addr = "127.0.0.1:" + port.ToString()
+
+	// 1. Connect, COTP CR/CC, SetupCommunication
+	let baseCore = t.AssertOk(S7ClientCore.New(.S7_1200, 0u8, 1u8, limits))
+	var client = S7TcpClient.New(baseCore, limits)
+	let pduLen = t.AssertOk(client.ConnectAndNegotiate(addr, 960u16, 3_000))
+	t.Equal(pduLen, 480u16)
+
+	// 2. Multi-DB Read
+	let rSpecs = [S7ItemSpec.Db(1u16, 0, .DWord, 1u16), S7ItemSpec.Db(2u16, 8, .Real, 1u16)]
+	_ = t.AssertOk(client.SendTpkt(t.AssertOk(client.core.BuildReadVar(rSpecs))))
+	match t.AssertOk(client.RecvS7Pdu(3_000)) {
+		.ReadVarResponse(_, items) => {
+			t.Equal(items.Len(), 2)
+			t.Equal(t.AssertOk(bytes.ReadU32BeSlice(items[0].data.AsSlice(), 0)), 0xCAFE_BABEu32)
+			let f = t.AssertOk(DecodeS7Real(items[1].data.AsSlice(), 0))
+			t.Assert(f > 50.4f32 && f < 50.6f32)
+		}
+		_ => t.Fail("expected ReadVarResponse")
+	}
+
+	// 3. Default Read-Only guard rejects WriteVar before hitting the wire
+	let wSpec = S7ItemSpec.Db(2u16, 8, .Real, 1u16)
+	let wItem = S7DataItem.ForWrite(wSpec, EncodeS7Real(75.25f32).AsSlice())
+	match client.core.BuildWriteVar([wSpec], [wItem]) {
+		.Err(e) => t.Equal(e.kind, .WriteProtected)
+		.Ok(_) => t.Fail("expected WriteProtected")
+	}
+
+	// 4. Opt into AllowReadWrite -> Write DB2 -> Read back
+	client.core = client.core.WithSafetyPolicy(S7SafetyPolicy.AllowReadWrite())
+	_ = t.AssertOk(client.SendTpkt(t.AssertOk(client.core.BuildWriteVar([wSpec], [wItem]))))
+	match t.AssertOk(client.RecvS7Pdu(3_000)) {
+		.WriteVarResponse(_, codes) => {
+			t.Equal(codes.Len(), 1)
+			t.Equal(codes[0], .Success)
+		}
+		_ => t.Fail("expected WriteVarResponse")
+	}
+
+	_ = t.AssertOk(client.SendTpkt(t.AssertOk(client.core.BuildReadVar([wSpec]))))
+	match t.AssertOk(client.RecvS7Pdu(3_000)) {
+		.ReadVarResponse(_, items) => {
+			let f = t.AssertOk(DecodeS7Real(items[0].data.AsSlice(), 0))
+			t.Assert(f > 75.2f32 && f < 75.3f32)
+		}
+		_ => t.Fail("expected ReadVarResponse after WriteVar")
+	}
+
+	// 5. Adversarial malformed TPKT on raw socket triggers DecodeError cleanly without crashing server
+	var raw = t.AssertOk(net.TcpStream.Connect(t.AssertSome(net.SocketAddr.Parse(addr))))
+	let badTpkt: Array[U8, 4] = [0x09u8, 0x00u8, 0x00u8, 0x10u8]
+	_ = t.AssertOk(raw.Write(badTpkt.AsSlice()))
+	match server.decodeErrorCh.RecvTimeoutMs(2_000) {
+		.Ok(k) => t.Equal(k, .Protocol)
+		_ => t.Fail("expected DecodeError(.Protocol) on bad TPKT version")
+	}
+	raw.Close()
+
+	client.Close()
+	server.Shutdown()
+}

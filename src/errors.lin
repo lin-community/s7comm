@@ -1,0 +1,373 @@
+//! Error types, S7 error class/code & return-code decoders, safety policy, and protocol limits.
+
+/// Package version matching `lin.toml`.
+pub const VERSION: String = "0.1.0"
+
+/// Classification of an `s7comm` error.
+pub enum S7ErrorKind {
+	InvalidConfig
+	InvalidTpkt
+	InvalidCotp
+	InvalidPdu
+	LimitExceeded
+	ProtocolState
+	WriteProtected
+	PlcError
+	Transport
+}
+
+def S7ErrorKind: Eq, ToString {
+	/// Returns `true` if both error kinds match.
+	@NoGC
+	pub fun Eq(self, other: S7ErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.InvalidTpkt => match other {
+				.InvalidTpkt => true
+				_ => false
+			}
+			.InvalidCotp => match other {
+				.InvalidCotp => true
+				_ => false
+			}
+			.InvalidPdu => match other {
+				.InvalidPdu => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.ProtocolState => match other {
+				.ProtocolState => true
+				_ => false
+			}
+			.WriteProtected => match other {
+				.WriteProtected => true
+				_ => false
+			}
+			.PlcError => match other {
+				.PlcError => true
+				_ => false
+			}
+			.Transport => match other {
+				.Transport => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the canonical lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.InvalidTpkt => "invalid_tpkt"
+			.InvalidCotp => "invalid_cotp"
+			.InvalidPdu => "invalid_pdu"
+			.LimitExceeded => "limit_exceeded"
+			.ProtocolState => "protocol_state"
+			.WriteProtected => "write_protected"
+			.PlcError => "plc_error"
+			.Transport => "transport"
+		}
+	}
+}
+
+/// Structured error returned by `s7comm` codecs, session state machines, and transport adapters.
+pub struct S7Error {
+	pub kind: S7ErrorKind
+	pub errorClass: U8
+	pub errorCode: U8
+	pub message: String
+}
+
+def S7Error {
+	/// Creates a general `S7Error` with zero PLC error class/code.
+	pub fun New(kind: S7ErrorKind, message: String) -> S7Error {
+		S7Error{
+			kind: kind
+			errorClass: 0u8
+			errorCode: 0u8
+			message: message
+		}
+	}
+
+	/// Creates an `S7Error` from an S7 AckData `(errorClass, errorCode)` pair.
+	pub fun FromPlcCode(errorClass: U8, errorCode: U8) -> S7Error {
+		let desc = DescribeS7Error(errorClass, errorCode)
+		S7Error{
+			kind: .PlcError
+			errorClass: errorClass
+			errorCode: errorCode
+			message: desc
+		}
+	}
+}
+
+def S7Error: ToString {
+	/// Formats this error into a readable diagnostic string.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Siemens S7 header error class (present in Ack and AckData PDUs).
+pub enum S7ErrorClass {
+	NoError
+	ApplicationRelationship
+	ObjectDefinition
+	NoResourcesAvailable
+	ErrorOnServiceProcessing
+	ErrorOnSupplies
+	AccessError
+	Unknown(U8)
+}
+
+def S7ErrorClass {
+	/// Decodes a raw 8-bit S7 error class byte.
+	@NoGC
+	pub fun FromByte(b: U8) -> S7ErrorClass {
+		if b == 0x00u8 {
+			return .NoError
+		}
+		if b == 0x81u8 {
+			return .ApplicationRelationship
+		}
+		if b == 0x82u8 {
+			return .ObjectDefinition
+		}
+		if b == 0x83u8 {
+			return .NoResourcesAvailable
+		}
+		if b == 0x84u8 {
+			return .ErrorOnServiceProcessing
+		}
+		if b == 0x85u8 {
+			return .ErrorOnSupplies
+		}
+		if b == 0x87u8 {
+			return .AccessError
+		}
+		.Unknown(b)
+	}
+}
+
+def S7ErrorClass: Eq, ToString {
+	/// Returns `true` if both error classes match.
+	@NoGC
+	pub fun Eq(self, other: S7ErrorClass) -> Bool {
+		match self {
+			.NoError => match other {
+				.NoError => true
+				_ => false
+			}
+			.ApplicationRelationship => match other {
+				.ApplicationRelationship => true
+				_ => false
+			}
+			.ObjectDefinition => match other {
+				.ObjectDefinition => true
+				_ => false
+			}
+			.NoResourcesAvailable => match other {
+				.NoResourcesAvailable => true
+				_ => false
+			}
+			.ErrorOnServiceProcessing => match other {
+				.ErrorOnServiceProcessing => true
+				_ => false
+			}
+			.ErrorOnSupplies => match other {
+				.ErrorOnSupplies => true
+				_ => false
+			}
+			.AccessError => match other {
+				.AccessError => true
+				_ => false
+			}
+			.Unknown(a) => match other {
+				.Unknown(b) => a == b
+				_ => false
+			}
+		}
+	}
+
+	/// Returns a human-readable description of the S7 error class.
+	pub fun ToString(self) -> String {
+		match self {
+			.NoError => "NoError"
+			.ApplicationRelationship => "ApplicationRelationship"
+			.ObjectDefinition => "ObjectDefinition"
+			.NoResourcesAvailable => "NoResourcesAvailable"
+			.ErrorOnServiceProcessing => "ErrorOnServiceProcessing"
+			.ErrorOnSupplies => "ErrorOnSupplies"
+			.AccessError => "AccessError"
+			.Unknown(b) => "UnknownClass(" + b.ToString() + ")"
+		}
+	}
+}
+
+/// Decodes a Siemens S7 `(errorClass, errorCode)` pair into a human-readable diagnostic message.
+pub fun DescribeS7Error(errorClass: U8, errorCode: U8) -> String {
+	let cls = S7ErrorClass.FromByte(errorClass)
+	if errorClass == 0x00u8 && errorCode == 0x00u8 {
+		return "NoError"
+	}
+	let detail = if errorClass == 0x81u8 && errorCode == 0x04u8 {
+		"context not supported"
+	} else if errorClass == 0x85u8 && errorCode == 0x00u8 {
+		"wrong PDU size"
+	} else if errorClass == 0x87u8 && errorCode == 0x02u8 {
+		"write protection active"
+	} else if errorClass == 0x84u8 && errorCode == 0x04u8 {
+		"severe error on service processing"
+	} else {
+		"code=" + errorCode.ToString()
+	}
+	cls.ToString() + " (" + detail + ")"
+}
+
+/// Per-item return code in S7 `ReadVar` / `WriteVar` responses.
+pub enum S7ReturnCode {
+	Reserved
+	HardwareError
+	AccessingObjectNotAllowed
+	InvalidAddress
+	DataTypeNotSupported
+	DataTypeInconsistent
+	ObjectDoesNotExist
+	Success
+	Unknown(U8)
+}
+
+def S7ReturnCode {
+	/// Encodes this return code to its wire byte.
+	@NoGC
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.Reserved => 0x00u8
+			.HardwareError => 0x01u8
+			.AccessingObjectNotAllowed => 0x03u8
+			.InvalidAddress => 0x05u8
+			.DataTypeNotSupported => 0x06u8
+			.DataTypeInconsistent => 0x07u8
+			.ObjectDoesNotExist => 0x0Au8
+			.Success => 0xFFu8
+			.Unknown(b) => b
+		}
+	}
+
+	/// Decodes a wire byte into an `S7ReturnCode`.
+	@NoGC
+	pub fun FromByte(b: U8) -> S7ReturnCode {
+		if b == 0xFFu8 {
+			return .Success
+		}
+		if b == 0x00u8 {
+			return .Reserved
+		}
+		if b == 0x01u8 {
+			return .HardwareError
+		}
+		if b == 0x03u8 {
+			return .AccessingObjectNotAllowed
+		}
+		if b == 0x05u8 {
+			return .InvalidAddress
+		}
+		if b == 0x06u8 {
+			return .DataTypeNotSupported
+		}
+		if b == 0x07u8 {
+			return .DataTypeInconsistent
+		}
+		if b == 0x0Au8 {
+			return .ObjectDoesNotExist
+		}
+		.Unknown(b)
+	}
+
+	/// Returns `true` if this return code is `0xFF` (`Success`).
+	@NoGC
+	pub fun IsSuccess(self) -> Bool {
+		match self {
+			.Success => true
+			_ => false
+		}
+	}
+}
+
+def S7ReturnCode: Eq, ToString {
+	/// Returns `true` if both return codes match.
+	@NoGC
+	pub fun Eq(self, other: S7ReturnCode) -> Bool {
+		self.ToByte() == other.ToByte()
+	}
+
+	/// Returns the symbolic name for this return code.
+	pub fun ToString(self) -> String {
+		match self {
+			.Reserved => "Reserved"
+			.HardwareError => "HardwareError"
+			.AccessingObjectNotAllowed => "AccessingObjectNotAllowed"
+			.InvalidAddress => "InvalidAddress"
+			.DataTypeNotSupported => "DataTypeNotSupported"
+			.DataTypeInconsistent => "DataTypeInconsistent"
+			.ObjectDoesNotExist => "ObjectDoesNotExist"
+			.Success => "Success"
+			.Unknown(b) => "Unknown(" + b.ToString() + ")"
+		}
+	}
+}
+
+/// Hard resource limits enforced against malformed/oversized TPKT, COTP, and S7 PDUs.
+pub struct S7Limits {
+	pub maxTpktLength: I64 = 4_096
+	pub maxPduLength: I64 = 960
+	pub maxItemsPerRequest: I64 = 64
+	pub maxReassembledBytes: I64 = 16_384
+}
+
+def S7Limits {
+	/// Returns default safe limits for S7comm framing and decoding.
+	pub fun Default() -> S7Limits {
+		S7Limits{}
+	}
+
+	/// Validates that all configured limits are within valid protocol ranges.
+	pub fun Validate(self) -> Unit ! S7Error {
+		if self.maxTpktLength < 16 || self.maxTpktLength > 65_535 {
+			return .Err(S7Error.New(.InvalidConfig, "maxTpktLength must be in 16..65535"))
+		}
+		if self.maxPduLength < 32 || self.maxPduLength > 65_535 {
+			return .Err(S7Error.New(.InvalidConfig, "maxPduLength must be in 32..65535"))
+		}
+		if self.maxItemsPerRequest <= 0 || self.maxItemsPerRequest > 255 {
+			return .Err(S7Error.New(.InvalidConfig, "maxItemsPerRequest must be in 1..255"))
+		}
+		if self.maxReassembledBytes < self.maxPduLength {
+			return .Err(S7Error.New(.InvalidConfig, "maxReassembledBytes must be >= maxPduLength"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Safety guard policy preventing accidental PLC writes unless explicitly authorized.
+pub struct S7SafetyPolicy {
+	pub allowWrite: Bool = false
+}
+
+def S7SafetyPolicy {
+	/// Returns the default strict read-only safety policy (`allowWrite = false`).
+	pub fun ReadOnly() -> S7SafetyPolicy {
+		S7SafetyPolicy{ allowWrite: false }
+	}
+
+	/// Returns an explicitly authorized read/write policy (`allowWrite = true`).
+	pub fun AllowReadWrite() -> S7SafetyPolicy {
+		S7SafetyPolicy{ allowWrite: true }
+	}
+}

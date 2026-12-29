@@ -1,0 +1,215 @@
+//! Sans-IO unit tests and adversarial framing tests for `s7comm`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+@Test
+fun TestTpktAndCotpTsapModelsAndReassembly(t: ^testing.Test) {
+	let limits = S7Limits.Default()
+
+	// Verify TSAP encoding for S7-200, S7-300, S7-400, S7-1200, S7-1500
+	let t200 = t.AssertOk(DefaultTsapPair(.S7_200, 0u8, 0u8))
+	t.Equal(t200.0, 0x1000u16)
+	t.Equal(t200.1, 0x1001u16)
+	let t300 = t.AssertOk(DefaultTsapPair(.S7_300, 0u8, 2u8))
+	t.Equal(t300.0, 0x0100u16)
+	t.Equal(t300.1, 0x0102u16)
+	let t400 = t.AssertOk(DefaultTsapPair(.S7_400, 1u8, 3u8))
+	t.Equal(t400.1, 0x0123u16)
+	let t1200 = t.AssertOk(DefaultTsapPair(.S7_1200, 0u8, 1u8))
+	t.Equal(t1200.1, 0x0201u16)
+	let t1500 = t.AssertOk(DefaultTsapPair(.S7_1500, 0u8, 1u8))
+	t.Equal(t1500.1, 0x0201u16)
+
+	// COTP CR / CC / DR round-trip inside TPKT
+	let cr = CotpConnect{
+		dstRef: 0u16
+		srcRef: 0x0011u16
+		srcTsap: t1500.0
+		dstTsap: t1500.1
+	}
+	var wire = List[U8].New()
+	_ = t.AssertOk(EncodeTpkt(TpktFrame{ payload: EncodeCotp(.ConnectRequest(cr)) }, limits, var wire))
+	let decTpkt = t.AssertSome(t.AssertOk(TryDecodeTpkt(wire.AsSlice(), limits)))
+	t.Equal(decTpkt.1, wire.Len())
+	match t.AssertOk(DecodeCotp(decTpkt.0.payload.AsSlice())) {
+		.ConnectRequest(got) => {
+			t.Equal(got.srcRef, 0x0011u16)
+			t.Equal(got.srcTsap, 0x0100u16)
+			t.Equal(got.dstTsap, 0x0201u16)
+		}
+		_ => t.Fail("expected ConnectRequest")
+	}
+
+	let drBytes = EncodeCotp(.DisconnectRequest(CotpDisconnect{ dstRef: 1u16; srcRef: 2u16; reason: 0x80u8 }))
+	match t.AssertOk(DecodeCotp(drBytes.AsSlice())) {
+		.DisconnectRequest(dr) => {
+			t.Equal(dr.dstRef, 1u16)
+			t.Equal(dr.reason, 0x80u8)
+		}
+		_ => t.Fail("expected DisconnectRequest")
+	}
+
+	// COTP EOT multi-fragment reassembly
+	var reasm = CotpReassembler.New(limits)
+	let p1 = List[U8].New()
+	p1.AppendSlice(b"HELLO-")
+	let p2 = List[U8].New()
+	p2.AppendSlice(b"S7COMM")
+	t.Assert(match t.AssertOk(reasm.Push(CotpData{ tpduNumber: 0u8; eot: false; userData: p1 })) {
+		.None => true
+		.Some(_) => false
+	})
+	let full = t.AssertSome(t.AssertOk(reasm.Push(CotpData{ tpduNumber: 1u8; eot: true; userData: p2 })))
+	t.Equal(String.FromBytes(full.AsSlice()), "HELLO-S7COMM")
+}
+
+@Test
+fun TestMultiAreaReadWriteAndReadOnlySafetyGuard(t: ^testing.Test) {
+	let limits = S7Limits.Default()
+	var plc = S7MockPlcCore.New(480u16, S7SafetyPolicy.AllowReadWrite(), limits)
+	plc.AddDataBlock(10u16, 128)
+	// Seed DB10: Word at 0 = 0x1234, Real at 4 = 27.5f32, S7 String at 16 = "LINE1"
+	let wVal = List[U8].New()
+	bytes.AppendU16Be(wVal, 0x1234u16)
+	_ = t.AssertOk(plc.SeedDbBytes(10u16, 0, wVal.AsSlice()))
+	_ = t.AssertOk(plc.SeedDbBytes(10u16, 4, EncodeS7Real(27.5f32).AsSlice()))
+	let s7Str = t.AssertOk(EncodeS7String("LINE1", 10u8))
+	_ = t.AssertOk(plc.SeedDbBytes(10u16, 16, s7Str.AsSlice()))
+	// Seed M (Flags), I (Inputs), Q (Outputs), T (Timers), C (Counters)
+	_ = t.AssertOk(plc.SeedAreaBytes(.Flags, 2, b"\x04")) // M2.2 = 1
+	_ = t.AssertOk(plc.SeedAreaBytes(.Inputs, 0, b"\xAA"))
+	_ = t.AssertOk(plc.SeedAreaBytes(.Outputs, 0, b"\x55"))
+	_ = t.AssertOk(plc.SeedAreaBytes(.Timers, 0, b"\x00\x2A"))
+	_ = t.AssertOk(plc.SeedAreaBytes(.Counters, 0, b"\x00\x07"))
+
+	// Client starts with DEFAULT Read-Only safety guard
+	var client = t.AssertOk(S7ClientCore.New(.S7_1500, 0u8, 1u8, limits))
+	let cc = t.AssertSome(t.AssertOk(plc.HandleTpkt(t.AssertOk(client.BuildCotpConnect()))))
+	_ = t.AssertOk(client.HandleCotpConfirm(cc))
+	let setupResp = t.AssertSome(t.AssertOk(plc.HandleTpkt(t.AssertOk(client.BuildSetupCommunication(960u16)))))
+	match t.AssertSome(t.AssertOk(client.HandleDataFrame(setupResp))) {
+		.SetupCommResponse(_, p) => t.Equal(p.pduLength, 480u16)
+		_ => t.Fail("expected SetupCommResponse")
+	}
+
+	// Multi-item ReadVar spanning DB, M(bit), I, Q, T, C, Real, String
+	let specs = [
+		S7ItemSpec.Db(10u16, 0, .Word, 1u16),
+		S7ItemSpec.Db(10u16, 4, .Real, 1u16),
+		S7ItemSpec.Db(10u16, 16, .Byte, 12u16),
+		S7ItemSpec.BitAt(.Flags, 0u16, 2, 2u8),
+		S7ItemSpec{
+			area: .Inputs
+			byteOffset: 0
+			transportSize: .Byte
+			count: 1u16
+		},
+		S7ItemSpec{
+			area: .Outputs
+			byteOffset: 0
+			transportSize: .Byte
+			count: 1u16
+		},
+		S7ItemSpec{
+			area: .Timers
+			byteOffset: 0
+			transportSize: .Timer
+			count: 1u16
+		},
+		S7ItemSpec{
+			area: .Counters
+			byteOffset: 0
+			transportSize: .Counter
+			count: 1u16
+		},
+	]
+	let readReply = t.AssertSome(t.AssertOk(plc.HandleTpkt(t.AssertOk(client.BuildReadVar(specs)))))
+	match t.AssertSome(t.AssertOk(client.HandleDataFrame(readReply))) {
+		.ReadVarResponse(_, items) => {
+			t.Equal(items.Len(), 8)
+			t.Equal(items[0].returnCode, .Success)
+			t.Equal(t.AssertOk(bytes.ReadU16BeSlice(items[0].data.AsSlice(), 0)), 0x1234u16)
+			let realV = t.AssertOk(DecodeS7Real(items[1].data.AsSlice(), 0))
+			t.Assert(realV > 27.4f32 && realV < 27.6f32)
+			t.Equal(t.AssertOk(DecodeS7String(items[2].data.AsSlice())), "LINE1")
+			t.Equal(items[3].data[0], 1u8)
+			t.Equal(items[4].data[0], 0xAAu8)
+			t.Equal(items[5].data[0], 0x55u8)
+			t.Equal(t.AssertOk(bytes.ReadU16BeSlice(items[6].data.AsSlice(), 0)), 42u16)
+			t.Equal(t.AssertOk(bytes.ReadU16BeSlice(items[7].data.AsSlice(), 0)), 7u16)
+		}
+		_ => t.Fail("expected ReadVarResponse")
+	}
+
+	// Read-Only safety guard MUST block WriteVar by default!
+	let writeSpec = S7ItemSpec.Db(10u16, 4, .Real, 1u16)
+	let writeVal = S7DataItem.ForWrite(writeSpec, EncodeS7Real(99.25f32).AsSlice())
+	match client.BuildWriteVar([writeSpec], [writeVal]) {
+		.Err(e) => t.Equal(e.kind, .WriteProtected)
+		.Ok(_) => t.Fail("expected WriteProtected under default ReadOnly policy")
+	}
+
+	// Explicitly enable AllowReadWrite and execute WriteVar
+	var rwClient = client.WithSafetyPolicy(S7SafetyPolicy.AllowReadWrite())
+	let wReply = t.AssertSome(t.AssertOk(plc.HandleTpkt(t.AssertOk(rwClient.BuildWriteVar([writeSpec], [writeVal])))))
+	match t.AssertSome(t.AssertOk(rwClient.HandleDataFrame(wReply))) {
+		.WriteVarResponse(_, codes) => {
+			t.Equal(codes.Len(), 1)
+			t.Equal(codes[0], .Success)
+		}
+		_ => t.Fail("expected WriteVarResponse")
+	}
+
+	// Verify S7 ErrorClass / ErrorCode decoding
+	let errDesc = DescribeS7Error(0x87u8, 0x02u8)
+	t.Assert(errDesc.Contains("AccessError"))
+	t.Assert(errDesc.Contains("write protection"))
+}
+
+@Test
+fun TestMalformedTpktCotpAndPduFuzz(t: ^testing.Test) {
+	let limits = S7Limits{
+		maxTpktLength: 1_024
+		maxPduLength: 480
+		maxItemsPerRequest: 16
+		maxReassembledBytes: 2_048
+	}
+
+	// Wrong TPKT version (2 instead of 3)
+	let badVer: Array[U8, 6] = [2u8, 0u8, 0u8, 6u8, 2u8, 0xF0u8]
+	match TryDecodeTpkt(badVer.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .InvalidTpkt)
+		.Ok(_) => t.Fail("expected InvalidTpkt on version=2")
+	}
+
+	// Oversized TPKT length (> 1024)
+	let hugeTpkt: Array[U8, 4] = [3u8, 0u8, 0x20u8, 0x00u8]
+	match TryDecodeTpkt(hugeTpkt.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded on oversized TPKT")
+	}
+
+	// Truncated TPKT returns .Ok(.None)
+	let partialTpkt: Array[U8, 6] = [3u8, 0u8, 0u8, 20u8, 2u8, 0xF0u8]
+	t.Assert(match t.AssertOk(TryDecodeTpkt(partialTpkt.AsSlice(), limits)) {
+		.None => true
+		.Some(_) => false
+	})
+
+	// Bad S7 protocol ID (0x33 instead of 0x32)
+	let badPdu: Array[U8, 10] = [0x33u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+	match DecodeS7Pdu(badPdu.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .InvalidPdu)
+		.Ok(_) => t.Fail("expected InvalidPdu on bad protocol ID")
+	}
+
+	// Truncated S7 PDU claiming paramLen=50 in 10 bytes
+	let truncPdu: Array[U8, 10] = [0x32u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 50u8, 0u8, 0u8]
+	match DecodeS7Pdu(truncPdu.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .InvalidPdu)
+		.Ok(_) => t.Fail("expected InvalidPdu on truncated S7 PDU")
+	}
+}

@@ -1,0 +1,729 @@
+//! S7comm PDU (`0x32` Job / Ack / AckData / UserData) codec: SetupCommunication, ReadVar, WriteVar.
+
+import bytes
+
+/// S7comm Protocol ID byte (`0x32`).
+pub const S7_PROTOCOL_ID: U8 = 0x32u8
+
+/// S7comm PDU type (`ROSCTR`).
+pub enum S7PduType {
+	Job
+	Ack
+	AckData
+	UserData
+}
+
+def S7PduType {
+	/// Encodes to wire byte (`1`, `2`, `3`, `7`).
+	@NoGC
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.Job => 0x01u8
+			.Ack => 0x02u8
+			.AckData => 0x03u8
+			.UserData => 0x07u8
+		}
+	}
+
+	/// Decodes from wire byte.
+	pub fun FromByte(b: U8) -> S7PduType ! S7Error {
+		if b == 0x01u8 {
+			return .Ok(.Job)
+		}
+		if b == 0x02u8 {
+			return .Ok(.Ack)
+		}
+		if b == 0x03u8 {
+			return .Ok(.AckData)
+		}
+		if b == 0x07u8 {
+			return .Ok(.UserData)
+		}
+		.Err(S7Error.New(.InvalidPdu, "invalid S7 ROSCTR PDU type: " + b.ToString()))
+	}
+}
+
+def S7PduType: Eq {
+	/// Returns `true` if both PDU types match.
+	@NoGC
+	pub fun Eq(self, other: S7PduType) -> Bool {
+		self.ToByte() == other.ToByte()
+	}
+}
+
+/// S7 function codes inside Job / AckData parameter blocks.
+pub const S7_FUNC_READ_VAR: U8 = 0x04u8
+pub const S7_FUNC_WRITE_VAR: U8 = 0x05u8
+pub const S7_FUNC_SETUP_COMM: U8 = 0xF0u8
+
+/// S7 memory area identifiers (`DB`, `M`, `I`, `Q`, `T`, `C`, etc.).
+pub enum S7Area {
+	Inputs
+	Outputs
+	Flags
+	DataBlock
+	Counters
+	Timers
+}
+
+def S7Area {
+	/// Encodes to S7 wire area byte (`I=0x81`, `Q=0x82`, `M=0x83`, `DB=0x84`, `C=0x1C`, `T=0x1D`).
+	@NoGC
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.Inputs => 0x81u8
+			.Outputs => 0x82u8
+			.Flags => 0x83u8
+			.DataBlock => 0x84u8
+			.Counters => 0x1Cu8
+			.Timers => 0x1Du8
+		}
+	}
+
+	/// Decodes from S7 wire area byte.
+	pub fun FromByte(b: U8) -> S7Area ! S7Error {
+		if b == 0x81u8 {
+			return .Ok(.Inputs)
+		}
+		if b == 0x82u8 {
+			return .Ok(.Outputs)
+		}
+		if b == 0x83u8 {
+			return .Ok(.Flags)
+		}
+		if b == 0x84u8 {
+			return .Ok(.DataBlock)
+		}
+		if b == 0x1Cu8 {
+			return .Ok(.Counters)
+		}
+		if b == 0x1Du8 {
+			return .Ok(.Timers)
+		}
+		.Err(S7Error.New(.InvalidPdu, "unsupported S7 memory area byte: " + b.ToString()))
+	}
+}
+
+def S7Area: Eq {
+	/// Returns `true` if both areas match.
+	@NoGC
+	pub fun Eq(self, other: S7Area) -> Bool {
+		self.ToByte() == other.ToByte()
+	}
+}
+
+/// S7 addressing transport size (`Bit`, `Byte`, `Char`, `Word`, `DWord`, `Real`, `Counter`, `Timer`).
+pub enum S7TransportSize {
+	Bit
+	Byte
+	Char
+	Word
+	DWord
+	Real
+	Counter
+	Timer
+}
+
+def S7TransportSize {
+	/// Encodes to wire addressing transport-size code.
+	@NoGC
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.Bit => 0x01u8
+			.Byte => 0x02u8
+			.Char => 0x03u8
+			.Word => 0x04u8
+			.DWord => 0x06u8
+			.Real => 0x08u8
+			.Counter => 0x1Cu8
+			.Timer => 0x1Du8
+		}
+	}
+
+	/// Decodes from wire addressing transport-size code.
+	pub fun FromByte(b: U8) -> S7TransportSize ! S7Error {
+		if b == 0x01u8 {
+			return .Ok(.Bit)
+		}
+		if b == 0x02u8 {
+			return .Ok(.Byte)
+		}
+		if b == 0x03u8 {
+			return .Ok(.Char)
+		}
+		if b == 0x04u8 {
+			return .Ok(.Word)
+		}
+		if b == 0x06u8 {
+			return .Ok(.DWord)
+		}
+		if b == 0x08u8 {
+			return .Ok(.Real)
+		}
+		if b == 0x1Cu8 {
+			return .Ok(.Counter)
+		}
+		if b == 0x1Du8 {
+			return .Ok(.Timer)
+		}
+		.Err(S7Error.New(.InvalidPdu, "unsupported S7 transport size: " + b.ToString()))
+	}
+
+	/// Returns the byte width of one element for this transport size.
+	@NoGC
+	pub fun ElementBytes(self) -> I64 {
+		match self {
+			.Bit | .Byte | .Char => 1
+			.Word | .Counter | .Timer => 2
+			.DWord | .Real => 4
+		}
+	}
+
+	/// Returns the S7 data-item transport size code (`0x03` Bit, `0x04` Byte/Word/DWord, `0x07` Real, `0x09` OctetString).
+	@NoGC
+	pub fun DataItemTypeByte(self) -> U8 {
+		match self {
+			.Bit => 0x03u8
+			.Real => 0x07u8
+			.Char => 0x09u8
+			_ => 0x04u8
+		}
+	}
+}
+
+def S7TransportSize: Eq {
+	/// Returns `true` if both transport sizes match.
+	@NoGC
+	pub fun Eq(self, other: S7TransportSize) -> Bool {
+		self.ToByte() == other.ToByte()
+	}
+}
+
+/// A single S7-ANY variable address item (12 bytes on the wire).
+pub struct S7ItemSpec {
+	pub area: S7Area
+	pub dbNumber: U16 = 0u16
+	pub byteOffset: I64 = 0
+	pub bitOffset: U8 = 0u8
+	pub transportSize: S7TransportSize = .Byte
+	pub count: U16 = 1u16
+}
+
+def S7ItemSpec {
+	/// Helper constructing a Data Block (`DB`) byte/word/dword/real/string address.
+	pub fun Db(dbNumber: U16, byteOffset: I64, transportSize: S7TransportSize, count: U16) -> S7ItemSpec {
+		S7ItemSpec{
+			area: .DataBlock
+			dbNumber: dbNumber
+			byteOffset: byteOffset
+			bitOffset: 0u8
+			transportSize: transportSize
+			count: count
+		}
+	}
+
+	/// Helper constructing a single bit address (`M`, `I`, `Q`, or `DB`).
+	pub fun BitAt(area: S7Area, dbNumber: U16, byteOffset: I64, bitOffset: U8) -> S7ItemSpec {
+		S7ItemSpec{
+			area: area
+			dbNumber: dbNumber
+			byteOffset: byteOffset
+			bitOffset: bitOffset
+			transportSize: .Bit
+			count: 1u16
+		}
+	}
+
+	/// Validates address bounds (`bitOffset <= 7`, 24-bit S7 bit-address range).
+	pub fun Validate(self) -> Unit ! S7Error {
+		if self.byteOffset < 0 || self.byteOffset > 2_097_151 {
+			return .Err(S7Error.New(.InvalidPdu, "S7 byteOffset out of 21-bit range"))
+		}
+		if self.bitOffset > 7u8 {
+			return .Err(S7Error.New(.InvalidPdu, "S7 bitOffset must be in 0..7"))
+		}
+		if self.count == 0u16 {
+			return .Err(S7Error.New(.InvalidPdu, "S7 item count must be >= 1"))
+		}
+		.Ok(.())
+	}
+}
+
+/// One data item returned by `ReadVar` or sent in `WriteVar`.
+pub struct S7DataItem {
+	pub returnCode: S7ReturnCode
+	pub dataTransportSize: U8
+	pub data: List[U8]
+}
+
+def S7DataItem {
+	/// Builds a `WriteVar` data item matching `spec`'s transport size.
+	pub fun ForWrite(spec: S7ItemSpec, raw: Slice[U8]) -> S7DataItem {
+		let copy = List[U8].WithCapacity(raw.Len())
+		if raw.Len() > 0 {
+			copy.AppendSlice(raw)
+		}
+		S7DataItem{
+			returnCode: .Reserved
+			dataTransportSize: spec.transportSize.DataItemTypeByte()
+			data: copy
+		}
+	}
+}
+
+/// Negotiated `SetupCommunication` parameters.
+pub struct SetupCommParams {
+	pub maxAmqCalling: U16 = 1u16
+	pub maxAmqCalled: U16 = 1u16
+	pub pduLength: U16 = 480u16
+}
+
+/// Decoded high-level S7comm PDU.
+pub enum S7Pdu {
+	SetupCommRequest(U16, SetupCommParams)
+	SetupCommResponse(U16, SetupCommParams)
+	ReadVarRequest(U16, List[S7ItemSpec])
+	ReadVarResponse(U16, List[S7DataItem])
+	WriteVarRequest(U16, List[S7ItemSpec], List[S7DataItem])
+	WriteVarResponse(U16, List[S7ReturnCode])
+	Ack(U16, U8, U8)
+	ErrorResponse(U16, U8, U8)
+	UserData(U16, List[U8], List[U8])
+}
+
+/// Encodes a Siemens S7 `STRING` (`[maxLen, curLen, ascii...]`).
+pub fun EncodeS7String(s: String, maxLen: U8) -> List[U8] ! S7Error {
+	let raw = s.Bytes()
+	if raw.Len() > maxLen as I64 {
+		return .Err(S7Error.New(.InvalidPdu, "string exceeds S7 STRING maxLen"))
+	}
+	let out = List[U8].WithCapacity(2 + maxLen as I64)
+	out.Push(maxLen)
+	out.Push(raw.Len() as U8)
+	if raw.Len() > 0 {
+		out.AppendSlice(raw)
+	}
+	var pad = raw.Len()
+	for pad < maxLen as I64 {
+		out.Push(0u8)
+		pad += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes a Siemens S7 `STRING` (`[maxLen, curLen, bytes...]`).
+pub fun DecodeS7String(raw: Slice[U8]) -> String ! S7Error {
+	if raw.Len() < 2 {
+		return .Err(S7Error.New(.InvalidPdu, "S7 STRING shorter than 2-byte header"))
+	}
+	let maxLen = raw[0] as I64
+	let curLen = raw[1] as I64
+	if curLen > maxLen || 2 + curLen > raw.Len() {
+		return .Err(S7Error.New(.InvalidPdu, "S7 STRING curLen out of bounds"))
+	}
+	.Ok(String.FromBytes(raw[2..2 + curLen]))
+}
+
+/// Encodes a big-endian IEEE-754 `F32` (S7 `REAL`) into 4 bytes.
+pub fun EncodeS7Real(v: F32) -> List[U8] {
+	let out = List[U8].WithCapacity(4)
+	bytes.AppendU32Be(out, v.ToBits())
+	out
+}
+
+/// Decodes a big-endian IEEE-754 `F32` (S7 `REAL`) from `raw` at `offset`.
+pub fun DecodeS7Real(raw: Slice[U8], offset: I64) -> F32 ! S7Error {
+	match bytes.ReadU32BeSlice(raw, offset) {
+		.Ok(bits) => .Ok(F32.FromBits(bits))
+		.Err(_) => .Err(S7Error.New(.InvalidPdu, "S7 REAL truncated"))
+	}
+}
+
+fun WriteItemSpec(out: List[U8], spec: S7ItemSpec) -> Unit ! S7Error {
+	try spec.Validate()
+	out.Push(0x12u8) // Variable specification
+	out.Push(0x0Au8) // Length of following address specification
+	out.Push(0x10u8) // Syntax ID: S7ANY
+	out.Push(spec.transportSize.ToByte())
+	bytes.AppendU16Be(out, spec.count)
+	bytes.AppendU16Be(out, if spec.area == .DataBlock {
+		spec.dbNumber
+	} else {
+		0u16
+	})
+	out.Push(spec.area.ToByte())
+	let bitAddr = (spec.byteOffset << 3) | (spec.bitOffset as I64)
+	out.Push(((bitAddr >> 16) & 0xFF) as U8)
+	out.Push(((bitAddr >> 8) & 0xFF) as U8)
+	out.Push((bitAddr & 0xFF) as U8)
+	.Ok(.())
+}
+
+fun ReadItemSpec(raw: Slice[U8], offset: I64) -> S7ItemSpec ! S7Error {
+	if offset + 12 > raw.Len() {
+		return .Err(S7Error.New(.InvalidPdu, "truncated S7 item specification"))
+	}
+	if raw[offset] != 0x12u8 || raw[offset + 1] != 0x0Au8 || raw[offset + 2] != 0x10u8 {
+		return .Err(S7Error.New(.InvalidPdu, "unsupported S7 variable syntax ID"))
+	}
+	let ts = try S7TransportSize.FromByte(raw[offset + 3])
+	let count = match bytes.ReadU16BeSlice(raw, offset + 4) {
+		.Ok(v) => v
+		.Err(_) => return .Err(S7Error.New(.InvalidPdu, "failed to read S7 item count"))
+	}
+	let dbNum = match bytes.ReadU16BeSlice(raw, offset + 6) {
+		.Ok(v) => v
+		.Err(_) => return .Err(S7Error.New(.InvalidPdu, "failed to read S7 dbNumber"))
+	}
+	let area = try S7Area.FromByte(raw[offset + 8])
+	let bitAddr = ((raw[offset + 9] as I64) << 16) | ((raw[offset + 10] as I64) << 8) | (raw[offset + 11] as I64)
+	let spec = S7ItemSpec{
+		area: area
+		dbNumber: dbNum
+		byteOffset: bitAddr >> 3
+		bitOffset: (bitAddr & 0x07) as U8
+		transportSize: ts
+		count: count
+	}
+	try spec.Validate()
+	.Ok(spec)
+}
+
+fun WriteDataItem(out: List[U8], item: S7DataItem, padEven: Bool) {
+	out.Push(item.returnCode.ToByte())
+	out.Push(item.dataTransportSize)
+	// Data transport sizes 0x04 (Byte/Word/DWord) and 0x05 (Integer) encode length in bits;
+	// 0x03 (Bit), 0x07 (Real), 0x09 (OctetString) encode length in bytes.
+	let lenVal: I64 = if item.dataTransportSize == 0x04u8 || item.dataTransportSize == 0x05u8 {
+		item.data.Len() * 8
+	} else {
+		item.data.Len()
+	}
+	bytes.AppendU16Be(out, lenVal as U16)
+	if item.data.Len() > 0 {
+		out.AppendSlice(item.data.AsSlice())
+	}
+	if padEven && (item.data.Len() & 1) == 1 {
+		out.Push(0u8)
+	}
+}
+
+fun ReadDataItem(raw: Slice[U8], offset: I64, hasNext: Bool) -> struct(S7DataItem, I64) ! S7Error {
+	if offset + 4 > raw.Len() {
+		return .Err(S7Error.New(.InvalidPdu, "truncated S7 data item header"))
+	}
+	let rc = S7ReturnCode.FromByte(raw[offset])
+	let dts = raw[offset + 1]
+	let rawLen = match bytes.ReadU16BeSlice(raw, offset + 2) {
+		.Ok(v) => v as I64
+		.Err(_) => return .Err(S7Error.New(.InvalidPdu, "failed to read S7 data item length"))
+	}
+	let byteLen: I64 = if dts == 0x04u8 || dts == 0x05u8 {
+		if (rawLen & 7) != 0 {
+			rawLen / 8 + 1
+		} else {
+			rawLen / 8
+		}
+	} else {
+		rawLen
+	}
+	if offset + 4 + byteLen > raw.Len() {
+		return .Err(S7Error.New(.InvalidPdu, "S7 data item payload exceeds PDU bounds"))
+	}
+	let data = List[U8].WithCapacity(byteLen)
+	if byteLen > 0 {
+		data.AppendSlice(raw[offset + 4..offset + 4 + byteLen])
+	}
+	var nextOff = offset + 4 + byteLen
+	if hasNext && (byteLen & 1) == 1 && nextOff < raw.Len() {
+		nextOff += 1
+	}
+	.Ok(.(S7DataItem{ returnCode: rc; dataTransportSize: dts; data: data }, nextOff))
+}
+
+/// Encodes an `S7Pdu` into wire bytes, validating against `limits.maxPduLength`.
+pub fun EncodeS7Pdu(pdu: S7Pdu, limits: S7Limits) -> List[U8] ! S7Error {
+	try limits.Validate()
+	let params = List[U8].New()
+	let data = List[U8].New()
+	var pduType: S7PduType = .Job
+	var pduRef: U16 = 0u16
+	var errClass: U8 = 0u8
+	var errCode: U8 = 0u8
+	var hasErrorFields = false
+
+	match pdu {
+		.SetupCommRequest(ref, p) => {
+			pduType = .Job
+			pduRef = ref
+			params.Push(S7_FUNC_SETUP_COMM)
+			params.Push(0u8)
+			bytes.AppendU16Be(params, p.maxAmqCalling)
+			bytes.AppendU16Be(params, p.maxAmqCalled)
+			bytes.AppendU16Be(params, p.pduLength)
+		}
+		.SetupCommResponse(ref, p) => {
+			pduType = .AckData
+			pduRef = ref
+			hasErrorFields = true
+			params.Push(S7_FUNC_SETUP_COMM)
+			params.Push(0u8)
+			bytes.AppendU16Be(params, p.maxAmqCalling)
+			bytes.AppendU16Be(params, p.maxAmqCalled)
+			bytes.AppendU16Be(params, p.pduLength)
+		}
+		.ReadVarRequest(ref, items) => {
+			if items.Len() > limits.maxItemsPerRequest {
+				return .Err(S7Error.New(.LimitExceeded, "ReadVar item count exceeds maxItemsPerRequest"))
+			}
+			pduType = .Job
+			pduRef = ref
+			params.Push(S7_FUNC_READ_VAR)
+			params.Push(items.Len() as U8)
+			var i: I64 = 0
+			for i < items.Len() {
+				try WriteItemSpec(params, items[i])
+				i += 1
+			}
+		}
+		.ReadVarResponse(ref, items) => {
+			pduType = .AckData
+			pduRef = ref
+			hasErrorFields = true
+			params.Push(S7_FUNC_READ_VAR)
+			params.Push(items.Len() as U8)
+			var i: I64 = 0
+			for i < items.Len() {
+				WriteDataItem(data, items[i], i + 1 < items.Len())
+				i += 1
+			}
+		}
+		.WriteVarRequest(ref, specs, values) => {
+			if specs.Len() != values.Len() {
+				return .Err(S7Error.New(.InvalidPdu, "WriteVar specs and values length mismatch"))
+			}
+			if specs.Len() > limits.maxItemsPerRequest {
+				return .Err(S7Error.New(.LimitExceeded, "WriteVar item count exceeds maxItemsPerRequest"))
+			}
+			pduType = .Job
+			pduRef = ref
+			params.Push(S7_FUNC_WRITE_VAR)
+			params.Push(specs.Len() as U8)
+			var i: I64 = 0
+			for i < specs.Len() {
+				try WriteItemSpec(params, specs[i])
+				WriteDataItem(data, values[i], i + 1 < values.Len())
+				i += 1
+			}
+		}
+		.WriteVarResponse(ref, codes) => {
+			pduType = .AckData
+			pduRef = ref
+			hasErrorFields = true
+			params.Push(S7_FUNC_WRITE_VAR)
+			params.Push(codes.Len() as U8)
+			var i: I64 = 0
+			for i < codes.Len() {
+				data.Push(codes[i].ToByte())
+				i += 1
+			}
+		}
+		.Ack(ref, ec, ecode) => {
+			pduType = .Ack
+			pduRef = ref
+			errClass = ec
+			errCode = ecode
+			hasErrorFields = true
+		}
+		.ErrorResponse(ref, ec, ecode) => {
+			pduType = .AckData
+			pduRef = ref
+			errClass = ec
+			errCode = ecode
+			hasErrorFields = true
+		}
+		.UserData(ref, uParams, uData) => {
+			pduType = .UserData
+			pduRef = ref
+			if uParams.Len() > 0 {
+				params.AppendSlice(uParams.AsSlice())
+			}
+			if uData.Len() > 0 {
+				data.AppendSlice(uData.AsSlice())
+			}
+		}
+	}
+
+	let hdrLen = if hasErrorFields { 12 } else { 10 }
+	let totalLen = hdrLen + params.Len() + data.Len()
+	if totalLen > limits.maxPduLength {
+		return .Err(S7Error.New(.LimitExceeded, "encoded S7 PDU exceeds maxPduLength"))
+	}
+	let out = List[U8].WithCapacity(totalLen)
+	out.Push(S7_PROTOCOL_ID)
+	out.Push(pduType.ToByte())
+	bytes.AppendU16Be(out, 0u16) // reserved
+	bytes.AppendU16Be(out, pduRef)
+	bytes.AppendU16Be(out, params.Len() as U16)
+	bytes.AppendU16Be(out, data.Len() as U16)
+	if hasErrorFields {
+		out.Push(errClass)
+		out.Push(errCode)
+	}
+	if params.Len() > 0 {
+		out.AppendSlice(params.AsSlice())
+	}
+	if data.Len() > 0 {
+		out.AppendSlice(data.AsSlice())
+	}
+	.Ok(out)
+}
+
+/// Decodes an `S7Pdu` from a reassembled S7comm payload slice.
+pub fun DecodeS7Pdu(raw: Slice[U8], limits: S7Limits) -> S7Pdu ! S7Error {
+	try limits.Validate()
+	if raw.Len() < 10 {
+		return .Err(S7Error.New(.InvalidPdu, "S7 PDU shorter than 10-byte header"))
+	}
+	if raw.Len() > limits.maxPduLength {
+		return .Err(S7Error.New(.LimitExceeded, "S7 PDU exceeds maxPduLength"))
+	}
+	if raw[0] != S7_PROTOCOL_ID {
+		return .Err(S7Error.New(.InvalidPdu, "invalid S7 protocol ID (expected 0x32)"))
+	}
+	let pduType = try S7PduType.FromByte(raw[1])
+	let pduRef = match bytes.ReadU16BeSlice(raw, 4) {
+		.Ok(v) => v
+		.Err(_) => return .Err(S7Error.New(.InvalidPdu, "failed to read pduRef"))
+	}
+	let paramLen = match bytes.ReadU16BeSlice(raw, 6) {
+		.Ok(v) => v as I64
+		.Err(_) => return .Err(S7Error.New(.InvalidPdu, "failed to read paramLen"))
+	}
+	let dataLen = match bytes.ReadU16BeSlice(raw, 8) {
+		.Ok(v) => v as I64
+		.Err(_) => return .Err(S7Error.New(.InvalidPdu, "failed to read dataLen"))
+	}
+
+	let hasErr = pduType == .Ack || pduType == .AckData
+	let hdrLen = if hasErr { 12 } else { 10 }
+	if raw.Len() < hdrLen + paramLen + dataLen {
+		return .Err(S7Error.New(.InvalidPdu, "S7 PDU truncated before param/data end"))
+	}
+	let errClass = if hasErr { raw[10] } else { 0u8 }
+	let errCode = if hasErr { raw[11] } else { 0u8 }
+	let paramSlice = raw[hdrLen..hdrLen + paramLen]
+	let dataSlice = raw[hdrLen + paramLen..hdrLen + paramLen + dataLen]
+
+	if pduType == .Ack {
+		return .Ok(.Ack(pduRef, errClass, errCode))
+	}
+	if pduType == .UserData {
+		let up = List[U8].WithCapacity(paramSlice.Len())
+		if paramSlice.Len() > 0 {
+			up.AppendSlice(paramSlice)
+		}
+		let ud = List[U8].WithCapacity(dataSlice.Len())
+		if dataSlice.Len() > 0 {
+			ud.AppendSlice(dataSlice)
+		}
+		return .Ok(.UserData(pduRef, up, ud))
+	}
+	if pduType == .AckData && (errClass != 0u8 || errCode != 0u8) {
+		return .Ok(.ErrorResponse(pduRef, errClass, errCode))
+	}
+	if paramSlice.Len() < 2 {
+		return .Err(S7Error.New(.InvalidPdu, "S7 Job/AckData missing function header"))
+	}
+	let func = paramSlice[0]
+
+	if func == S7_FUNC_SETUP_COMM {
+		if paramSlice.Len() < 8 {
+			return .Err(S7Error.New(.InvalidPdu, "SetupCommunication parameter block shorter than 8 bytes"))
+		}
+		let amqCalling = match bytes.ReadU16BeSlice(paramSlice, 2) {
+			.Ok(v) => v
+			.Err(_) => return .Err(S7Error.New(.InvalidPdu, "bad maxAmqCalling"))
+		}
+		let amqCalled = match bytes.ReadU16BeSlice(paramSlice, 4) {
+			.Ok(v) => v
+			.Err(_) => return .Err(S7Error.New(.InvalidPdu, "bad maxAmqCalled"))
+		}
+		let pduLen = match bytes.ReadU16BeSlice(paramSlice, 6) {
+			.Ok(v) => v
+			.Err(_) => return .Err(S7Error.New(.InvalidPdu, "bad pduLength"))
+		}
+		let p = SetupCommParams{
+			maxAmqCalling: amqCalling
+			maxAmqCalled: amqCalled
+			pduLength: pduLen
+		}
+		if pduType == .Job {
+			return .Ok(.SetupCommRequest(pduRef, p))
+		}
+		return .Ok(.SetupCommResponse(pduRef, p))
+	}
+
+	if func == S7_FUNC_READ_VAR {
+		let count = paramSlice[1] as I64
+		if count > limits.maxItemsPerRequest {
+			return .Err(S7Error.New(.LimitExceeded, "ReadVar count exceeds maxItemsPerRequest"))
+		}
+		if pduType == .Job {
+			let specs = List[S7ItemSpec].WithCapacity(count)
+			var i: I64 = 0
+			var off: I64 = 2
+			for i < count {
+				specs.Push(try ReadItemSpec(paramSlice, off))
+				off += 12
+				i += 1
+			}
+			return .Ok(.ReadVarRequest(pduRef, specs))
+		}
+		let items = List[S7DataItem].WithCapacity(count)
+		var i: I64 = 0
+		var off: I64 = 0
+		for i < count {
+			let pair = try ReadDataItem(dataSlice, off, i + 1 < count)
+			items.Push(pair.0)
+			off = pair.1
+			i += 1
+		}
+		return .Ok(.ReadVarResponse(pduRef, items))
+	}
+
+	if func == S7_FUNC_WRITE_VAR {
+		let count = paramSlice[1] as I64
+		if count > limits.maxItemsPerRequest {
+			return .Err(S7Error.New(.LimitExceeded, "WriteVar count exceeds maxItemsPerRequest"))
+		}
+		if pduType == .Job {
+			let specs = List[S7ItemSpec].WithCapacity(count)
+			let values = List[S7DataItem].WithCapacity(count)
+			var i: I64 = 0
+			var pOff: I64 = 2
+			var dOff: I64 = 0
+			for i < count {
+				specs.Push(try ReadItemSpec(paramSlice, pOff))
+				pOff += 12
+				let pair = try ReadDataItem(dataSlice, dOff, i + 1 < count)
+				values.Push(pair.0)
+				dOff = pair.1
+				i += 1
+			}
+			return .Ok(.WriteVarRequest(pduRef, specs, values))
+		}
+		if dataSlice.Len() < count {
+			return .Err(S7Error.New(.InvalidPdu, "WriteVar response shorter than item count"))
+		}
+		let codes = List[S7ReturnCode].WithCapacity(count)
+		var i: I64 = 0
+		for i < count {
+			codes.Push(S7ReturnCode.FromByte(dataSlice[i]))
+			i += 1
+		}
+		return .Ok(.WriteVarResponse(pduRef, codes))
+	}
+
+	.Err(S7Error.New(.InvalidPdu, "unsupported S7 function code: " + func.ToString()))
+}

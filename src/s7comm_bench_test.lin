@@ -1,0 +1,47 @@
+//! Quick microbenchmarks for `s7comm` TPKT + COTP + S7 ReadVar codec.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchS7ReadVarDecode(b: ^testing.Bench) {
+	let limits = S7Limits.Default()
+	let specs = [
+		S7ItemSpec.Db(1u16, 0, .DWord, 1u16),
+		S7ItemSpec.Db(2u16, 8, .Real, 1u16),
+		S7ItemSpec.BitAt(.Flags, 0u16, 4, 3u8),
+	]
+	let pduBytes = match EncodeS7Pdu(.ReadVarRequest(7u16, specs), limits) {
+		.Ok(v) => v
+		.Err(_) => List[U8].New()
+	}
+	var wire = List[U8].WithCapacity(pduBytes.Len() + 8)
+	_ = EncodeTpkt(
+		TpktFrame{
+			payload: EncodeCotp(.Data(CotpData{ tpduNumber: 0u8; eot: true; userData: pduBytes }))
+		},
+		limits,
+		var wire,
+	)
+	let slice = wire.AsSlice()
+	b.SetBytes(slice.Len())
+	b.Iter { =>
+		match TryDecodeTpkt(slice, limits) {
+			.Ok(opt) => match opt {
+				.Some(pair) => match DecodeCotp(pair.0.payload.AsSlice()) {
+					.Ok(cotp) => match cotp {
+						.Data(dt) => match DecodeS7Pdu(dt.userData.AsSlice(), limits) {
+							.Ok(_) => b.Keep(pair.1)
+							.Err(_) => b.Keep(-3)
+						}
+						_ => b.Keep(-2)
+					}
+					.Err(_) => b.Keep(-2)
+				}
+				.None => b.Keep(0)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
