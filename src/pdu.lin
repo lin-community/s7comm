@@ -427,7 +427,7 @@ fun ReadDataItem(raw: Slice[U8], offset: I64, hasNext: Bool) -> struct(S7DataIte
 	} else {
 		rawLen
 	}
-	if offset + 4 + byteLen > raw.Len() {
+	if byteLen < 0 || byteLen > raw.Len() - (offset + 4) {
 		return .Err(S7Error.New(.InvalidPdu, "S7 data item payload exceeds PDU bounds"))
 	}
 	let data = List[U8].WithCapacity(byteLen)

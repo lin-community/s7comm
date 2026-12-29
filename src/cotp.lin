@@ -272,7 +272,7 @@ def CotpReassembler {
 
 	/// Feeds one `CotpData` segment; returns `.Ok(.Some(completeS7Pdu))` when `eot == true`.
 	pub fun Push(var self, seg: CotpData) -> ?List[U8] ! S7Error {
-		if self.buf.Len() + seg.userData.Len() > self.limits.maxReassembledBytes {
+		if seg.userData.Len() > self.limits.maxReassembledBytes - self.buf.Len() {
 			self.buf.Clear()
 			return .Err(S7Error.New(.LimitExceeded, "COTP reassembled payload exceeds maxReassembledBytes"))
 		}

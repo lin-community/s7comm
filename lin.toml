@@ -1,6 +1,6 @@
 [package]
 name = "s7comm"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin Siemens S7comm / ISO-on-TCP (RFC 1006 TPKT, ISO 8073 COTP, S7 PDU) Sans-IO codec, read-only safety guard, and smart-socket transport adapter."
