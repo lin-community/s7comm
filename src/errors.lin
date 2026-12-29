@@ -1,7 +1,7 @@
 //! Error types, S7 error class/code & return-code decoders, safety policy, and protocol limits.
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.1.1"
+pub const VERSION: String = "0.1.2"
 
 /// Classification of an `s7comm` error.
 pub enum S7ErrorKind {
@@ -130,28 +130,16 @@ def S7ErrorClass {
 	/// Decodes a raw 8-bit S7 error class byte.
 	@NoGC
 	pub fun FromByte(b: U8) -> S7ErrorClass {
-		if b == 0x00u8 {
-			return .NoError
+		match b {
+			0x00u8 => .NoError
+			0x81u8 => .ApplicationRelationship
+			0x82u8 => .ObjectDefinition
+			0x83u8 => .NoResourcesAvailable
+			0x84u8 => .ErrorOnServiceProcessing
+			0x85u8 => .ErrorOnSupplies
+			0x87u8 => .AccessError
+			_ => .Unknown(b)
 		}
-		if b == 0x81u8 {
-			return .ApplicationRelationship
-		}
-		if b == 0x82u8 {
-			return .ObjectDefinition
-		}
-		if b == 0x83u8 {
-			return .NoResourcesAvailable
-		}
-		if b == 0x84u8 {
-			return .ErrorOnServiceProcessing
-		}
-		if b == 0x85u8 {
-			return .ErrorOnSupplies
-		}
-		if b == 0x87u8 {
-			return .AccessError
-		}
-		.Unknown(b)
 	}
 }
 
@@ -263,31 +251,17 @@ def S7ReturnCode {
 	/// Decodes a wire byte into an `S7ReturnCode`.
 	@NoGC
 	pub fun FromByte(b: U8) -> S7ReturnCode {
-		if b == 0xFFu8 {
-			return .Success
+		match b {
+			0xFFu8 => .Success
+			0x00u8 => .Reserved
+			0x01u8 => .HardwareError
+			0x03u8 => .AccessingObjectNotAllowed
+			0x05u8 => .InvalidAddress
+			0x06u8 => .DataTypeNotSupported
+			0x07u8 => .DataTypeInconsistent
+			0x0Au8 => .ObjectDoesNotExist
+			_ => .Unknown(b)
 		}
-		if b == 0x00u8 {
-			return .Reserved
-		}
-		if b == 0x01u8 {
-			return .HardwareError
-		}
-		if b == 0x03u8 {
-			return .AccessingObjectNotAllowed
-		}
-		if b == 0x05u8 {
-			return .InvalidAddress
-		}
-		if b == 0x06u8 {
-			return .DataTypeNotSupported
-		}
-		if b == 0x07u8 {
-			return .DataTypeInconsistent
-		}
-		if b == 0x0Au8 {
-			return .ObjectDoesNotExist
-		}
-		.Unknown(b)
 	}
 
 	/// Returns `true` if this return code is `0xFF` (`Success`).
@@ -333,11 +307,13 @@ pub struct S7Limits {
 
 def S7Limits {
 	/// Returns default safe limits for S7comm framing and decoding.
+	@Inline
 	pub fun Default() -> S7Limits {
 		S7Limits{}
 	}
 
 	/// Validates that all configured limits are within valid protocol ranges.
+	@Inline
 	pub fun Validate(self) -> Unit ! S7Error {
 		if self.maxTpktLength < 16 || self.maxTpktLength > 65_535 {
 			return .Err(S7Error.New(.InvalidConfig, "maxTpktLength must be in 16..65535"))
@@ -353,6 +329,41 @@ def S7Limits {
 		}
 		.Ok(.())
 	}
+}
+
+@Inline
+@NoGC
+fun LimitsValidFast(limits: S7Limits) -> Bool {
+	limits.maxTpktLength >= 16 && limits.maxTpktLength <= 65_535 && limits.maxPduLength >= 32 &&
+		limits.maxPduLength <= 65_535 && limits.maxItemsPerRequest > 0 &&
+		limits.maxItemsPerRequest <= 255 && limits.maxReassembledBytes >= limits.maxPduLength
+}
+
+@Inline
+@NoGC
+fun ReadU16BeAt(buf: Slice[U8], off: I64) -> U16 {
+	((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)
+}
+
+@Inline
+@NoGC
+fun ReadU32BeAt(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+@Inline
+fun PushU16Be(out: List[U8], v: U16) {
+	out.Push(((v >> 8u16) & 0xFFu16) as U8)
+	out.Push((v & 0xFFu16) as U8)
+}
+
+@Inline
+fun PushU32Be(out: List[U8], v: U32) {
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
 }
 
 /// Safety guard policy preventing accidental PLC writes unless explicitly authorized.

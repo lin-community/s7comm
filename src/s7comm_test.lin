@@ -216,7 +216,7 @@ fun TestMalformedTpktCotpAndPduFuzz(t: ^testing.Test) {
 
 @Test
 fun TestTpktBoundariesAndLimitsValidation(t: ^testing.Test) {
-	t.Equal(VERSION, "0.1.1")
+	t.Equal(VERSION, "0.1.2")
 	let limits = S7Limits{
 		maxTpktLength: 64
 		maxPduLength: 64
@@ -652,4 +652,133 @@ fun TestS7ConcurrentSansIoWorkersRace(t: ^testing.Test) {
 	for h in handles {
 		t.Assert(h.Join(), "concurrent S7 worker failed")
 	}
+}
+
+@Test
+fun TestS7DirectFastPathEncodeDecodeAndRejectionMatrix(t: ^testing.Test) {
+	let lim = S7Limits.Default()
+
+	// 1. Single-alloc fast-path encoders round-trip identically through DecodeS7Pdu.
+	let scReq = t.AssertOk(EncodeS7Pdu(
+		.SetupCommRequest(11u16, SetupCommParams{ maxAmqCalling: 2u16; maxAmqCalled: 3u16; pduLength: 480u16 }),
+		lim,
+	))
+	match t.AssertOk(DecodeS7Pdu(scReq.AsSlice(), lim)) {
+		.SetupCommRequest(ref, p) => {
+			t.Equal(ref, 11u16)
+			t.Equal(p.maxAmqCalling, 2u16)
+			t.Equal(p.maxAmqCalled, 3u16)
+			t.Equal(p.pduLength, 480u16)
+		}
+		_ => t.Fail("expected SetupCommRequest")
+	}
+
+	let ackRaw = t.AssertOk(EncodeS7Pdu(.Ack(12u16, 0x81u8, 0x04u8), lim))
+	match t.AssertOk(DecodeS7Pdu(ackRaw.AsSlice(), lim)) {
+		.Ack(ref, ec, code) => {
+			t.Equal(ref, 12u16)
+			t.Equal(ec, 0x81u8)
+			t.Equal(code, 0x04u8)
+		}
+		_ => t.Fail("expected Ack")
+	}
+
+	let errRaw = t.AssertOk(EncodeS7Pdu(.ErrorResponse(13u16, 0x87u8, 0x02u8), lim))
+	match t.AssertOk(DecodeS7Pdu(errRaw.AsSlice(), lim)) {
+		.ErrorResponse(ref, ec, code) => {
+			t.Equal(ref, 13u16)
+			t.Equal(ec, 0x87u8)
+			t.Equal(code, 0x02u8)
+		}
+		_ => t.Fail("expected ErrorResponse")
+	}
+
+	let wrRespRaw = t.AssertOk(EncodeS7Pdu(.WriteVarResponse(14u16, [.Success, .InvalidAddress, .HardwareError]), lim))
+	match t.AssertOk(DecodeS7Pdu(wrRespRaw.AsSlice(), lim)) {
+		.WriteVarResponse(ref, codes) => {
+			t.Equal(ref, 14u16)
+			t.Equal(codes.Len(), 3)
+			t.Equal(codes[0], S7ReturnCode.Success)
+			t.Equal(codes[1], S7ReturnCode.InvalidAddress)
+			t.Equal(codes[2], S7ReturnCode.HardwareError)
+		}
+		_ => t.Fail("expected WriteVarResponse")
+	}
+
+	// 2. ReadVarRequest covering all 6 S7 areas and all 8 transport sizes.
+	let specs = [
+		S7ItemSpec.Db(1u16, 0, .Bit, 1u16),
+		S7ItemSpec{
+			area: .Inputs
+			byteOffset: 2
+			transportSize: .Byte
+			count: 4u16
+		},
+		S7ItemSpec{
+			area: .Outputs
+			byteOffset: 4
+			transportSize: .Char
+			count: 2u16
+		},
+		S7ItemSpec{
+			area: .Flags
+			byteOffset: 6
+			transportSize: .Word
+			count: 1u16
+		},
+		S7ItemSpec.Db(5u16, 12, .DWord, 2u16),
+		S7ItemSpec.Db(5u16, 20, .Real, 1u16),
+		S7ItemSpec{
+			area: .Counters
+			byteOffset: 1
+			transportSize: .Counter
+			count: 1u16
+		},
+		S7ItemSpec{
+			area: .Timers
+			byteOffset: 2
+			transportSize: .Timer
+			count: 1u16
+		},
+	]
+	let rvRaw = t.AssertOk(EncodeS7Pdu(.ReadVarRequest(15u16, specs), lim))
+	match t.AssertOk(DecodeS7Pdu(rvRaw.AsSlice(), lim)) {
+		.ReadVarRequest(ref, got) => {
+			t.Equal(ref, 15u16)
+			t.Equal(got.Len(), specs.Len())
+			t.Equal(got[4].dbNumber, 5u16)
+			t.Equal(got[4].byteOffset, 12)
+			t.Equal(got[7].area, S7Area.Timers)
+			t.Equal(got[7].transportSize, S7TransportSize.Timer)
+		}
+		_ => t.Fail("expected ReadVarRequest")
+	}
+
+	// 3. Reject malformed ReadVarRequest item fields (bad syntax ID, bad transport size, count=0, bad area).
+	let badSyn = List[U8].WithCapacity(rvRaw.Len())
+	badSyn.AppendSlice(rvRaw.AsSlice())
+	badSyn[12] = 0x11u8
+	t.Equal(t.AssertErr(DecodeS7Pdu(badSyn.AsSlice(), lim)).kind, .InvalidPdu)
+
+	let badTs = List[U8].WithCapacity(rvRaw.Len())
+	badTs.AppendSlice(rvRaw.AsSlice())
+	badTs[15] = 0x99u8
+	t.Equal(t.AssertErr(DecodeS7Pdu(badTs.AsSlice(), lim)).kind, .InvalidPdu)
+
+	let zeroCnt = List[U8].WithCapacity(rvRaw.Len())
+	zeroCnt.AppendSlice(rvRaw.AsSlice())
+	zeroCnt[16] = 0u8
+	zeroCnt[17] = 0u8
+	t.Equal(t.AssertErr(DecodeS7Pdu(zeroCnt.AsSlice(), lim)).kind, .InvalidPdu)
+
+	let badArea = List[U8].WithCapacity(rvRaw.Len())
+	badArea.AppendSlice(rvRaw.AsSlice())
+	badArea[20] = 0x77u8
+	t.Equal(t.AssertErr(DecodeS7Pdu(badArea.AsSlice(), lim)).kind, .InvalidPdu)
+
+	// 4. DecodeS7Real rejects negative offset and truncated slices.
+	let rBytes = EncodeS7Real(-12.5 as F32)
+	t.Equal(t.AssertOk(DecodeS7Real(rBytes.AsSlice(), 0)), -12.5 as F32)
+	t.Equal(t.AssertErr(DecodeS7Real(rBytes.AsSlice(), -1)).kind, .InvalidPdu)
+	t.Equal(t.AssertErr(DecodeS7Real(rBytes.AsSlice()[0..3], 0)).kind, .InvalidPdu)
 }

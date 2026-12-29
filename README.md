@@ -13,12 +13,20 @@ Pure-Lin Siemens S7comm / ISO-on-TCP library featuring a portable Sans-IO protoc
 
 ## Installation
 
-Add `s7comm` to your `lin.toml` (requires Lin `>=0.22.0`):
+Add `s7comm` to your `lin.toml` (requires Lin `>=0.22.0-rc.1`):
 
 ```toml
 [dependencies]
-"lin-community/s7comm" = "^0.1.0"
+"lin-community/s7comm" = "^0.1.2"
 ```
+
+## Benchmarks
+
+Measured with `lin bench . --samples 5 --time 200ms` on `aarch64-macos` (`Lin 0.22.0-rc.1`, 100% safe pure Lin / zero `unsafe`):
+
+| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchS7ReadVarDecode` | `1.5 us` (`34.9 MB/s`) | `851.5 ns` | `1.76x` | `61.6 MB/s` | `355 B` | `6` |
 
 ## Quick Start
 

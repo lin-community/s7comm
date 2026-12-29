@@ -1,7 +1,5 @@
 //! ISO 8073 COTP (`CR`/`CC`/`DR`/`DT`), Siemens TSAP rack/slot encoding, and EOT fragmentation reassembly.
 
-import bytes
-
 /// COTP PDU type codes (upper nibble).
 pub const COTP_PDU_CR: U8 = 0xE0u8
 pub const COTP_PDU_CC: U8 = 0xD0u8
@@ -112,8 +110,8 @@ pub fun EncodeCotp(pdu: CotpPdu) -> List[U8] {
 			let out = List[U8].WithCapacity(7)
 			out.Push(6u8) // LI
 			out.Push(COTP_PDU_DR)
-			bytes.AppendU16Be(out, d.dstRef)
-			bytes.AppendU16Be(out, d.srcRef)
+			PushU16Be(out, d.dstRef)
+			PushU16Be(out, d.srcRef)
 			out.Push(d.reason)
 			out
 		}
@@ -137,8 +135,8 @@ fun EncodeCotpConnect(pduCode: U8, c: CotpConnect) -> List[U8] {
 	let out = List[U8].WithCapacity(18)
 	out.Push(17u8)
 	out.Push(pduCode)
-	bytes.AppendU16Be(out, c.dstRef)
-	bytes.AppendU16Be(out, c.srcRef)
+	PushU16Be(out, c.dstRef)
+	PushU16Be(out, c.srcRef)
 	out.Push(c.classOption)
 	// TPDU-SIZE param
 	out.Push(COTP_PARAM_TPDU_SIZE)
@@ -147,35 +145,34 @@ fun EncodeCotpConnect(pduCode: U8, c: CotpConnect) -> List[U8] {
 	// SRC-TSAP param
 	out.Push(COTP_PARAM_SRC_TSAP)
 	out.Push(2u8)
-	bytes.AppendU16Be(out, c.srcTsap)
+	PushU16Be(out, c.srcTsap)
 	// DST-TSAP param
 	out.Push(COTP_PARAM_DST_TSAP)
 	out.Push(2u8)
-	bytes.AppendU16Be(out, c.dstTsap)
+	PushU16Be(out, c.dstTsap)
 	out
 }
 
 /// Decodes an ISO 8073 COTP TPDU from a TPKT payload slice.
 pub fun DecodeCotp(raw: Slice[U8]) -> CotpPdu ! S7Error {
-	if raw.Len() < 3 {
+	let n = raw.Len()
+	if n < 3 {
 		return .Err(S7Error.New(.InvalidCotp, "COTP payload shorter than 3 bytes"))
 	}
 	let li = raw[0] as I64
-	if li < 2 || li + 1 > raw.Len() {
+	if li < 2 || li + 1 > n {
 		return .Err(S7Error.New(.InvalidCotp, "COTP header length indicator out of bounds"))
 	}
 	let pduType = raw[1] & 0xF0u8
 	if pduType == COTP_PDU_DT {
-		if li < 2 {
-			return .Err(S7Error.New(.InvalidCotp, "COTP DT header too short"))
-		}
 		let nrAndEot = raw[2]
 		let eot = (nrAndEot & 0x80u8) != 0u8
 		let tpduNum = nrAndEot & 0x7Fu8
 		let dataStart = li + 1
-		let userData = List[U8].WithCapacity(raw.Len() - dataStart)
-		if dataStart < raw.Len() {
-			userData.AppendSlice(raw[dataStart..raw.Len()])
+		let dataLen = n - dataStart
+		let userData = List[U8].WithCapacity(dataLen)
+		if dataLen > 0 {
+			userData.AppendSlice(raw[dataStart..n])
 		}
 		return .Ok(.Data(CotpData{ tpduNumber: tpduNum; eot: eot; userData: userData }))
 	}
@@ -183,14 +180,8 @@ pub fun DecodeCotp(raw: Slice[U8]) -> CotpPdu ! S7Error {
 		if li < 6 {
 			return .Err(S7Error.New(.InvalidCotp, "COTP CR/CC header shorter than 6 bytes"))
 		}
-		let dstRef = match bytes.ReadU16BeSlice(raw, 2) {
-			.Ok(v) => v
-			.Err(_) => return .Err(S7Error.New(.InvalidCotp, "failed to read COTP dstRef"))
-		}
-		let srcRef = match bytes.ReadU16BeSlice(raw, 4) {
-			.Ok(v) => v
-			.Err(_) => return .Err(S7Error.New(.InvalidCotp, "failed to read COTP srcRef"))
-		}
+		let dstRef = ReadU16BeAt(raw, 2)
+		let srcRef = ReadU16BeAt(raw, 4)
 		let cls = raw[6]
 		var tpduSize: U8 = 0x0Au8
 		var srcTsap: U16 = 0u16
@@ -210,15 +201,9 @@ pub fun DecodeCotp(raw: Slice[U8]) -> CotpPdu ! S7Error {
 			if pCode == COTP_PARAM_TPDU_SIZE && pLen == 1 {
 				tpduSize = raw[pos]
 			} else if pCode == COTP_PARAM_SRC_TSAP && pLen == 2 {
-				srcTsap = match bytes.ReadU16BeSlice(raw, pos) {
-					.Ok(v) => v
-					.Err(_) => return .Err(S7Error.New(.InvalidCotp, "invalid SRC-TSAP"))
-				}
+				srcTsap = ReadU16BeAt(raw, pos)
 			} else if pCode == COTP_PARAM_DST_TSAP && pLen == 2 {
-				dstTsap = match bytes.ReadU16BeSlice(raw, pos) {
-					.Ok(v) => v
-					.Err(_) => return .Err(S7Error.New(.InvalidCotp, "invalid DST-TSAP"))
-				}
+				dstTsap = ReadU16BeAt(raw, pos)
 			}
 			pos += pLen
 		}
@@ -239,14 +224,8 @@ pub fun DecodeCotp(raw: Slice[U8]) -> CotpPdu ! S7Error {
 		if li < 6 {
 			return .Err(S7Error.New(.InvalidCotp, "COTP DR header shorter than 6 bytes"))
 		}
-		let dstRef = match bytes.ReadU16BeSlice(raw, 2) {
-			.Ok(v) => v
-			.Err(_) => return .Err(S7Error.New(.InvalidCotp, "failed to read COTP DR dstRef"))
-		}
-		let srcRef = match bytes.ReadU16BeSlice(raw, 4) {
-			.Ok(v) => v
-			.Err(_) => return .Err(S7Error.New(.InvalidCotp, "failed to read COTP DR srcRef"))
-		}
+		let dstRef = ReadU16BeAt(raw, 2)
+		let srcRef = ReadU16BeAt(raw, 4)
 		let reason = raw[6]
 		return .Ok(.DisconnectRequest(CotpDisconnect{ dstRef: dstRef; srcRef: srcRef; reason: reason }))
 	}

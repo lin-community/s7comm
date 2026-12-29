@@ -13,12 +13,20 @@
 
 ## 安装
 
-在 `lin.toml` 中添加依赖（需要 Lin `>=0.22.0`）：
+在 `lin.toml` 中添加依赖（需要 Lin `>=0.22.0-rc.1`）：
 
 ```toml
 [dependencies]
-"lin-community/s7comm" = "^0.1.0"
+"lin-community/s7comm" = "^0.1.2"
 ```
+
+## 基准测试
+
+在 `aarch64-macos`（`Lin 0.22.0-rc.1`，100% 安全纯 Lin / 零 `unsafe`）下运行 `lin bench . --samples 5 --time 200ms` 实测结果：
+
+| Benchmark | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | 吞吐量 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchS7ReadVarDecode` | `1.5 us` (`34.9 MB/s`) | `851.5 ns` | `1.76x` | `61.6 MB/s` | `355 B` | `6` |
 
 ## 快速开始
 
